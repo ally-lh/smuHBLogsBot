@@ -207,26 +207,94 @@ def _find_date_column(date_row: list, target: date) -> Optional[int]:
 # UPCOMING SESSIONS
 # ──────────────────────────────────────────────────────────────
 
+def _read_tab(spreadsheet_id: str, sheet_name: str, creds_path: str):
+    """Open the tab and return (spreadsheet, worksheet, all cell values)."""
+    client      = _get_client(creds_path)
+    spreadsheet = client.open_by_key(spreadsheet_id)
+    sheet       = spreadsheet.worksheet(sheet_name)
+    return spreadsheet, sheet, sheet.get_all_values()
+
+
+def _infer_date(cell: str, ref: date) -> Optional[date]:
+    """Turn a "17 Mar, Tues" header into the first matching date on/after ref."""
+    m = re.match(r'^\s*(\d{1,2})\s+([A-Za-z]{3})', cell.strip())
+    if not m:
+        return None
+    for year in (ref.year, ref.year + 1):
+        try:
+            d = datetime.strptime(f"{int(m.group(1))} {m.group(2)} {year}", "%d %b %Y").date()
+        except ValueError:
+            continue
+        if d >= ref:
+            return d
+    return None
+
+
+def _session_from_column(rows: list[list[str]], col_idx: int, target_date: date) -> dict:
+    """Build the get_attendance()-shaped dict for one date column."""
+    def _col(row):
+        return row[col_idx].strip() if len(row) > col_idx else ""
+
+    attendance = {}
+    for row in rows[_DATA_ROW_START:]:
+        name = row[_NAME_COL].strip() if len(row) > _NAME_COL else ""
+        if not name or name.lower() in _NON_PLAYER_ROWS:
+            continue
+        attendance[name] = parse_cell(_col(row))
+
+    return {
+        "date":       target_date,
+        "venue":      _col(rows[_VENUE_ROW]) if len(rows) > _VENUE_ROW else "",
+        "time":       _col(rows[_TIME_ROW])  if len(rows) > _TIME_ROW  else "",
+        "attendance": attendance,
+    }
+
+
+def get_sessions_in_range(
+    spreadsheet_id: str,
+    sheet_name: str,
+    creds_path: str,
+    start: date,
+    end: date,
+) -> list[dict]:
+    """
+    Every visible training column dated start..end (inclusive), read in ONE
+    sheet fetch. Each entry is shaped like get_attendance()'s result.
+    Hidden columns are skipped (= no training). Sorted by date.
+    """
+    spreadsheet, sheet, rows = _read_tab(spreadsheet_id, sheet_name, creds_path)
+    if len(rows) <= _DATE_ROW:
+        return []
+    hidden = _get_hidden_columns(spreadsheet, sheet)
+    out = []
+    for i, cell in enumerate(rows[_DATE_ROW]):
+        if i in hidden:
+            continue
+        d = _infer_date(cell, start)
+        if d and start <= d <= end:
+            out.append(_session_from_column(rows, i, d))
+    out.sort(key=lambda s: s["date"])
+    return out
+
+
 def get_upcoming_sessions(
     spreadsheet_id: str,
     sheet_name: str,
     creds_path: str,
     limit: int = 3,
+    today: Optional[date] = None,
 ) -> list[dict]:
     """
     Return the next `limit` training sessions from today onwards.
     Each entry: {"date": date, "venue": str, "time": str}
     """
-    client      = _get_client(creds_path)
-    spreadsheet = client.open_by_key(spreadsheet_id)
-    sheet       = spreadsheet.worksheet(sheet_name)
-    rows        = sheet.get_all_values()
+    spreadsheet, sheet, rows = _read_tab(spreadsheet_id, sheet_name, creds_path)
 
     if len(rows) <= _DATE_ROW:
         return []
 
     hidden    = _get_hidden_columns(spreadsheet, sheet)
-    today     = date.today()
+    today     = today or date.today()
     date_row  = rows[_DATE_ROW]
     venue_row = rows[_VENUE_ROW] if len(rows) > _VENUE_ROW else []
     time_row  = rows[_TIME_ROW]  if len(rows) > _TIME_ROW  else []
@@ -284,10 +352,7 @@ def get_attendance(
     if target_date is None:
         target_date = date.today()
 
-    client      = _get_client(creds_path)
-    spreadsheet = client.open_by_key(spreadsheet_id)
-    sheet       = spreadsheet.worksheet(sheet_name)
-    rows        = sheet.get_all_values()
+    spreadsheet, sheet, rows = _read_tab(spreadsheet_id, sheet_name, creds_path)
 
     if len(rows) <= _DATE_ROW:
         return None
@@ -296,25 +361,7 @@ def get_attendance(
     if col_idx is None or col_idx in _get_hidden_columns(spreadsheet, sheet):
         return None
 
-    def _col(row):
-        return row[col_idx].strip() if len(row) > col_idx else ""
-
-    venue    = _col(rows[_VENUE_ROW]) if len(rows) > _VENUE_ROW else ""
-    time_str = _col(rows[_TIME_ROW])  if len(rows) > _TIME_ROW  else ""
-
-    attendance = {}
-    for row in rows[_DATA_ROW_START:]:
-        name = row[_NAME_COL].strip() if len(row) > _NAME_COL else ""
-        if not name or name.lower() in _NON_PLAYER_ROWS:
-            continue
-        attendance[name] = parse_cell(_col(row))
-
-    return {
-        "date":       target_date,
-        "venue":      venue,
-        "time":       time_str,
-        "attendance": attendance,
-    }
+    return _session_from_column(rows, col_idx, target_date)
 
 
 # ──────────────────────────────────────────────────────────────

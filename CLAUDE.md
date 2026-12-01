@@ -53,8 +53,12 @@
 | `DATABASE_URL`     | —                | Postgres URI (Supabase); when set, used instead of SQLite |
 | `DB_PATH`          | `hblogs.db`      | SQLite file path (local dev only)    |
 | `PORT`             | —                | If set, serves an HTTP health endpoint (Render/uptime pings) |
-| `ATTENDANCE_POST_TIME` | `15:00`      | Time (SGT, 24h HH:MM) of the daily day-before attendance post |
-| `IC_REMINDER_TIME` | `09:00`          | Time (SGT, 24h HH:MM) of the day-before heads-up DM to ICs |
+| `WEEKLY_POST_TIME` | `12:00`          | Default time (SGT) of the weekly card (day defaults to Sunday) |
+| `ATTENDANCE_POST_TIME` | `15:00`      | Default time (SGT) of the day-before attendance post |
+| `IC_REMINDER_TIME` | `09:00`          | Default time (SGT) of the day-before heads-up DM to ICs |
+
+The three times are only **defaults** — the main IC overrides them in-bot
+(`/admin → Times` or `/settime`), stored in the `settings` table.
 
 Storage backend: `database.py` uses Postgres when `DATABASE_URL` is set, SQLite otherwise.
 Deployment: see `deploy/DEPLOY.md` (Render free tier + Supabase + UptimeRobot).
@@ -100,31 +104,61 @@ attendance tab.
 ## Current commands at a glance
 
 ### Anyone
-- `/start` — welcome message + status
+- `/start` — welcome + status (`/start acceptic` deep link opens the IC accept card)
+- `/help` — commands for your role
+- `/guide` — plain-language "how this bot works" (uses live settings)
 - `/attendance` — pick from the next 7 sessions (view attendance)
 - `/attendancepos` — same 7-session picker, grouped by position
-- `/acceptic` — accept a pending IC handover
-- `/help` — this list
+- `/acceptic` — accept a pending IC handover (Accept/Decline buttons)
 
 ### IC-only (Training)
+- `/week` — this week's trainings in ONE card: tap a session to include ✅/skip ⬜, 👀 Preview, 🔁 format, 📤 Send N → ✅ Yes. One message per training. On the weekly day it shows next week; other days, the 7 days from today.
+- `/settings` — buttons only: **When** (weekly / day before / off), **How** (ask first / automatic, with confirm before switching to auto), **Format** (normal / by position), **Send to** (team chat / "my DM with the bot" / pick a different group-channel via Telegram's native chat picker)
+- `/cancel` (alias `/clear`) — pick an upcoming date → confirm → cancelled; pick a 🚫 one → restore
+- `/blast` — pick session → normal/position → confirm → sends now to the configured destination
 - `/training [DD/MM/YYYY] [venue] [time]` — manually create a training session (optional)
-- `/sheetattendance [DD/MM/YYYY]` — pull attendance for a specific date
-- `/reminderchat [@channel | -100id]` — redirect auto-reminders + day-before attendance post to the current chat, or to a channel by reference (from a PM); also works posted directly in a channel the bot administers
-- `/blast` — two-step picker (next 7 sessions → normal/position-grouped), then sends that attendance message to the reminder chat immediately; ignores the once-only marker and scheduled time
-
-**Auto-post behaviour:** daily at `ATTENDANCE_POST_TIME` SGT, the bot checks the sheet for a session dated tomorrow. If found, it auto-creates the training record (no manual `/training` needed) and posts the **normal attendance message** to the default reminder chat (`settings.reminder_chat`, set by `/reminderchat`). The `attendance_pos_sent_at` marker ensures it posts once per training. Position-grouped posts are available manually via `/blast` or `/attendancepos`.
-
-**IC heads-up:** daily at `IC_REMINDER_TIME` SGT (default 09:00), when training is tomorrow, the bot DMs every `ic`-role user (master if none) a reminder that the auto-post is coming, once per day (`settings.ic_reminder_sent_for` marker). The DM has **✅ Yes / ❌ No** buttons (`autopost_yes_YYYYMMDD` / `autopost_no_YYYYMMDD`, handled by `callback_autopost`): **No** sets `settings.auto_post_skip_for` to that date so the day-before auto-post is skipped; **Yes** clears it. No answer = the post goes out as usual. `/blast` still works after a No. There is no channel prep reminder — that was removed in favour of these DMs. There are also no live "📊 Sheet update" diff messages on training day — the 5-minute sheet polling job was removed as spam.
-
-**Cancellation semantics (both daily jobs):** the sheet is the source of truth — if there's no column for tomorrow, or that date column is **hidden** in the sheet, nothing is sent even when a DB training record exists. Hidden date columns are treated as "no training" everywhere (session pickers, `/sheetattendance`, `/blast`). A training cleared via `/clear` leaves a `status='cleared'` row that also suppresses auto-creation/posting for that date, even if the sheet still has the column.
-- Forwarding an `Attendance DD/MM/YY` message to the bot auto-creates a training + attendance
+- `/sheetattendance [DD/MM/YYYY]` — full breakdown for a specific date
+- `/reminderchat [@channel | -100id]` — set the team chat from inside it (or by reference from a PM); `/settings → Send to` is the easier way
 
 ### IC-only (Admin)
 - `/alias [sheet_name] as [display_name]` — map a sheet name to a display name; `/alias` alone lists all
 - `/unalias [sheet_name]` — remove a name alias
-- `/clear training` — cancel the current training
-- `/handover @username` — hand over IC role
+- `/handover @username` — confirm → bot gives a `t.me/<bot>?start=acceptic` link → they tap Accept. IC→IC handover removes current ICs on accept (master unaffected)
 - `/listic` — list IC/master users
 
-### Master-only
+### Master-only (the "main IC")
+- `/admin` — panel: 📜 activity log (paged), 👥 ICs (remove with confirm), ⏰ times (weekly day + three times, button grid), 🩺 sheet check, ⚙️ team settings
+- `/logs` — activity log
+- `/addic @username` — same link flow as handover but keeps existing ICs
+- `/settime card|post|heads HH:MM` — custom time (card = weekly card, post = day-before post, heads = IC heads-up)
 - `/removeic @username` — revoke IC access
+
+The `/` command menu is per-role (`BotCommandScopeChat` per IC/master, set at startup and on accept/remove).
+
+---
+
+## Scheduling
+
+One job, `_scheduler_tick`, runs **every minute** and reads the mode/times from
+the settings table (so changes apply without a redeploy). Each sub-job is gated
+by its time and a "done" marker, so restarts catch up but never repeat, and the
+sheet is read at most once per job per day (10-min retry throttle on sheet errors).
+
+| `schedule_mode` | What happens |
+|---|---|
+| `weekly` (default) | On `weekly_day` at `weekly_time` (default Sun 12:00): **ask** → DM every IC (master if none) the week card for next Mon–Sun; **auto** → send it all, DM ICs a summary. Marker `weekly_prompted_for` = week start. No trainings → nothing sent, just logged. |
+| `daily` | **ask** → heads-up DM at `ic_reminder_time` with ✅ Yes / ❌ No (`autopost_*`; No sets `auto_post_skip_for`). At `daily_post_time` the day-before post goes out (marker `daily_checked_for`). **auto** → no heads-up. |
+| `off` | Nothing automatic; `/week` and `/blast` still work. |
+
+**Destination** (`dest`): `group` → `settings.reminder_chat` (title in `reminder_chat_title`); `dm` → the DM of whoever taps Send, or for automatic sends the IC who chose DM mode (`dest_dm_user`).
+**Format** (`msg_format`): `norm` / `pos`, used by every automatic and weekly send.
+
+**No double posts:** every send path (week card, day-before, `/blast`) sets `training.attendance_pos_sent_at`. The day-before job skips sent trainings; the week card shows them as "📨 already sent" and un-ticks them by default.
+Week card state: `wk_sel_<YYYYMMDD>` (JSON toggles), `wk_status_<YYYYMMDD>` (`sent|@who|when|n` or `skipped|…`; "🔄 Reopen" clears it).
+
+**Cancellation semantics:** the sheet is the source of truth — no column, or a **hidden** column, = no training (session pickers, `/week`, all jobs). `/cancel` marks every record for the date `status='cleared'` (or inserts a cleared placeholder); a cleared row suppresses that date everywhere until restored, even if the sheet still has the column.
+- Forwarding an `Attendance DD/MM/YY` message to the bot auto-creates a training + attendance
+
+**Activity log:** `_log(user, action, detail)` → `activity_log` table (newest 500 kept). Log every send, settings/time change, cancel/restore, handover and job outcome. Only the master can view it.
+
+**Callback prefixes:** `att_pick_`, `attpos_pick_`, `blast_pick_`, `blast_type_`, `blast_go_`/`blast_no`, `autopost_`, `wk_`, `cfg_`, `cxl_`, `adm_`, `ho_`.

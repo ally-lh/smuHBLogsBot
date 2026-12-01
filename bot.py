@@ -6,35 +6,50 @@ Handball team attendance tracker for SMU.
 Commands
 ───────
 Public (anyone can DM the bot):
-  /start               — welcome + command list
+  /start               — welcome + status (deep link ?start=acceptic opens the IC accept card)
+  /help                — command list for your role
+  /guide               — plain-language "how this bot works"
   /attendance                           ← pick from next 7 sheet sessions; view attendance
   /attendancepos                        ← same picker, grouped by position
-  /acceptic            — accept a pending IC handover
+  /acceptic            — accept a pending IC handover (confirm button)
 
 IC-only:
+  /week                                 ← this week's trainings as one card: toggle, preview, Send → confirm
+  /settings                             ← when (weekly/day-before/off), ask-first vs auto, format, where to send
+  /cancel                               ← pick a date → confirm cancel (or restore); /clear does the same
+  /blast                                ← pick session → type → confirm, then send now
   /training [DD/MM/YYYY] [venue] [time] ← optional: manually create training
   /sheetattendance [DD/MM/YYYY]         ← pull attendance for a specific date
+  /reminderchat [@channel | -100id]     ← set the team chat (or use /settings → Send to → pick)
   /alias [sheet_name] as [display_name] ← map sheet name to display name
   /unalias [sheet_name]                 ← remove a name alias
-  /clear training
-  /handover @username
-  /reminderchat [@channel | -100id]     ← send reminders and day-before attendance here or to a channel
-  /blast                                ← pick from next 7 sessions + type, then send now
+  /handover @username                   ← confirm, then share the accept link
   /listic
 
-Master-only:
+Master-only (main IC):
+  /admin                                ← panel: activity log, manage ICs, times, sheet check
+  /logs                                 ← activity log
+  /addic @username                      ← add an IC without removing the others
+  /settime card|post|heads HH:MM        ← custom job times
   /removeic @username
 """
 
 import os
 import re
+import json
+import time
 import logging
+import html as _html
 from datetime import datetime, date, timedelta
 from typing import Optional
 from zoneinfo import ZoneInfo
 from dotenv import load_dotenv
 load_dotenv()
-from telegram import Update, ReplyKeyboardMarkup, InlineKeyboardButton, InlineKeyboardMarkup, BotCommand
+from telegram import (
+    Update, ReplyKeyboardMarkup, KeyboardButton, KeyboardButtonRequestChat,
+    InlineKeyboardButton, InlineKeyboardMarkup, BotCommand, BotCommandScopeChat, BotCommandScopeDefault,
+)
+from telegram.error import BadRequest
 from telegram.ext import Application, CommandHandler, CallbackQueryHandler, MessageHandler, filters, ContextTypes
 
 import database as db
@@ -73,11 +88,39 @@ def _parse_hhmm(env_key: str, default: str) -> tuple[int, int]:
     return hour, minute
 
 
-# Daily job times (SGT), both firing the day before a training:
-# the attendance post to the reminder chat, and the heads-up DM to ICs.
+# Default job times (SGT). These are only defaults — the main IC can change
+# them in-bot (/admin → Times), which stores them in the settings table.
 ATTENDANCE_POST_HOUR, ATTENDANCE_POST_MINUTE = _parse_hhmm("ATTENDANCE_POST_TIME", "15:00")
 IC_REMINDER_HOUR, IC_REMINDER_MINUTE         = _parse_hhmm("IC_REMINDER_TIME", "09:00")
+WEEKLY_HOUR, WEEKLY_MINUTE                   = _parse_hhmm("WEEKLY_POST_TIME", "12:00")
 AUTO_POST_SKIP_KEY = "auto_post_skip_for"  # settings key: date an IC said "No" to the auto-post
+DAILY_DONE_KEY     = "daily_checked_for"   # settings key: date the day-before post was evaluated
+IC_REMINDER_KEY    = "ic_reminder_sent_for"
+WEEKLY_DONE_KEY    = "weekly_prompted_for"  # settings key: week (start YYYYMMDD) the Sunday job ran for
+
+# ── Runtime settings (settings table; changed with buttons in /settings and /admin) ──
+SET_SCHEDULE   = "schedule_mode"        # weekly | daily | off
+SET_SEND_MODE  = "send_mode"            # ask (confirm button) | auto
+SET_FORMAT     = "msg_format"           # norm | pos
+SET_DEST       = "dest"                 # group (team chat) | dm (DM with the bot)
+SET_DEST_DM    = "dest_dm_user"         # whose DM, for automatic sends in dm mode
+SET_CHAT_TITLE = "reminder_chat_title"
+SET_WEEK_DAY   = "weekly_day"           # 0=Mon … 6=Sun
+SET_WEEK_TIME  = "weekly_time"
+SET_POST_TIME  = "daily_post_time"
+SET_HEADS_TIME = "ic_reminder_time"
+
+_DEFAULTS = {
+    SET_SCHEDULE:   "weekly",
+    SET_SEND_MODE:  "ask",
+    SET_FORMAT:     "norm",
+    SET_DEST:       "group",
+    SET_WEEK_DAY:   "6",
+    SET_WEEK_TIME:  f"{WEEKLY_HOUR:02d}:{WEEKLY_MINUTE:02d}",
+    SET_POST_TIME:  f"{ATTENDANCE_POST_HOUR:02d}:{ATTENDANCE_POST_MINUTE:02d}",
+    SET_HEADS_TIME: f"{IC_REMINDER_HOUR:02d}:{IC_REMINDER_MINUTE:02d}",
+}
+WEEKDAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
 
 if not BOT_TOKEN:
     raise RuntimeError("BOT_TOKEN environment variable is not set.")
@@ -209,94 +252,136 @@ def master_only(func):
     return wrapper
 
 
+
 # ──────────────────────────────────────────────────────────────
 # PUBLIC COMMANDS
 # ──────────────────────────────────────────────────────────────
 
+def _ic_keyboard(role: Optional[str]) -> ReplyKeyboardMarkup:
+    """Bottom-of-screen shortcut buttons for each role."""
+    if role in ("ic", "master"):
+        rows = [["/week", "/settings"], ["/cancel", "/blast"], ["/guide", "/help"]]
+        if role == "master":
+            rows.append(["/admin"])
+    else:
+        rows = [["/attendance", "/attendancepos"], ["/guide", "/help"]]
+    return ReplyKeyboardMarkup(rows, resize_keyboard=True)
+
+
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    # Deep link from /handover: t.me/<bot>?start=acceptic
+    if context.args and context.args[0] == "acceptic":
+        await _send_accept_card(update)
+        return
+
     role  = db.get_role(update.effective_user.id) or "viewer"
-    badge = {"master": "👑 Master", "ic": "🔑 IC", "viewer": "👁 Viewer"}.get(role, role)
+    badge = {"master": "👑 Main IC", "ic": "🔑 IC", "viewer": "👁 Viewer"}.get(role, role)
     is_ic = role in ("ic", "master")
 
-    lines = [f"<b>smuHBLogs</b> — {badge}\n"]
+    lines = [f"<b>smuHBLogs</b> — {badge}", ""]
 
     if is_ic:
-        training = db.get_active_training()
-
-        if not training:
-            lines += [
-                "No upcoming training set.\n",
-                "To get started:",
-                "• /training DD/MM/YYYY venue time — create a session",
-                "• /attendance — pick a session from Google Sheets",
-            ]
-            keyboard = [["/attendance", "/attendancepos"], ["/training", "/help"]]
-        else:
-            attendance = db.get_attendance_rows(training["id"])
-
-            lines += [
-                f"📅 <b>{training['date']}</b> · {training['venue']} · {training['report_time']}\n",
-            ]
-
-            # Attendance status
-            if attendance:
-                present_count = sum(1 for r in attendance if r["status"] != "absent")
-                lines.append(f"✅ Attendance: {present_count} people")
-            else:
-                lines += [
-                    "❌ Attendance not set",
-                    "",
-                    "<b>Next step:</b> Set attendance",
-                    "Run /attendance to pick a session from Google Sheets",
-                ]
-            keyboard = [["/attendance", "/attendancepos"], ["/sheetattendance", "/help"]]
-
-        lines.append("\n/help — all commands")
+        lines.append(f"<b>Next automatic step:</b> {escape(_next_auto_text())}")
+        if _cfg(SET_DEST) == "group" and not _default_reminder_chat():
+            lines.append("⚠️ No team chat set yet — open /settings → 📍 Send to.")
+        lines += [
+            "",
+            "📅 /week — this week's attendance (send it now)",
+            "⚙️ /settings — when, where &amp; which format",
+            "🚫 /cancel — cancel (or restore) a training",
+            "📤 /blast — send one training's attendance now",
+            "📘 /guide — how this bot works",
+        ]
+        if role == "master":
+            lines.append("👑 /admin — activity log, ICs &amp; times (only you)")
     else:
         lines += [
-            "Welcome! I'm the smuHBLogs bot, here to help track handball training attendance.\n\nStart here:",
+            "Hi! I post the handball training attendance from the team sheet.\n",
             "✅ /attendance — view attendance for an upcoming session",
             "🧩 /attendancepos — attendance grouped by position",
-            "✅ /acceptic — accept a pending IC handover",
+            "📘 /guide — how this bot works",
         ]
-        keyboard = [["/attendance", "/attendancepos"], ["/help"]]
 
-    reply_markup = ReplyKeyboardMarkup(keyboard, resize_keyboard=True)
-    await update.message.reply_text("\n".join(lines), parse_mode="HTML", reply_markup=reply_markup)
+    await update.message.reply_text(
+        "\n".join(lines), parse_mode="HTML", reply_markup=_ic_keyboard(role),
+    )
 
 
 async def cmd_help(update: Update, _context: ContextTypes.DEFAULT_TYPE):
     role  = db.get_role(update.effective_user.id) or "viewer"
     is_ic = role in ("ic", "master")
 
-    lines = ["📖 <b>Commands</b>\n"]
+    lines = ["📖 <b>Commands</b>  (new here? try /guide)\n"]
     lines += [
         "<b>Anyone:</b>",
         "/attendance — pick from the next 7 sessions (view attendance)",
         "/attendancepos — same 7-session picker, grouped by position",
         "/acceptic — accept a pending IC handover",
+        "/guide — how this bot works",
     ]
 
     if is_ic:
         lines += [
             "",
             "<b>Training:</b>",
-            "/training [DD/MM/YYYY] [venue] [time] — manually create a training session",
-            "/sheetattendance [DD/MM/YYYY] — pull attendance for a specific date",
-            "/reminderchat [@channel?] — send reminders + day-before attendance here (or to a channel)",
-            "/blast — pick from 7 sessions + message type, then send it now",
+            "/week — this week's trainings in one card: tick, preview, send",
+            "/settings — when to send, ask-first or auto, format, where",
+            "/cancel — cancel or restore a training (with confirm)",
+            "/blast — send one training's attendance now (with confirm)",
+            "/sheetattendance [DD/MM/YYYY] — full breakdown for a date",
+            "/training [DD/MM/YYYY] [venue] [time] — manually create a session",
+            "/reminderchat [@channel?] — set the team chat (or use /settings)",
             "",
             "<b>Admin:</b>",
             "/alias [sheet_name] as [display_name] — map a sheet name to a display name",
             "/unalias [sheet_name] — remove a name alias",
-            "/clear training — cancel the current training",
-            "/handover @username — hand over IC role",
+            "/handover @username — hand over IC role (they tap a link to accept)",
             "/listic — list who has IC/master access",
         ]
         if role == "master":
-            lines.append("/removeic @username — revoke IC access")
+            lines += [
+                "",
+                "<b>Main IC only:</b>",
+                "/admin — activity log, manage ICs, times, sheet check",
+                "/logs — activity log",
+                "/addic @username — add an IC (keeps the others)",
+                "/settime card|post|heads HH:MM — custom job time",
+                "/removeic @username — revoke IC access",
+            ]
 
     await update.message.reply_text("\n".join(lines), parse_mode="HTML")
+
+
+async def cmd_guide(update: Update, _context: ContextTypes.DEFAULT_TYPE):
+    """Plain-language explanation of how the bot works, using live settings."""
+    day   = WEEKDAYS[int(_cfg(SET_WEEK_DAY))]
+    wtime = _hhmm(SET_WEEK_TIME)
+    lines = [
+        "📘 <b>How this bot works</b>",
+        "",
+        "<b>1. The Google Sheet is the boss.</b> Each date column = a training. "
+        "Hide a column → no training that day. People fill in 1 / 0 / tbc as usual.",
+        "",
+        f"<b>2. Every {day} at {wtime}</b> I DM the ICs one card listing next week's trainings. "
+        "Tap a training to include ✅ or skip ⬜ it, tap 👀 Preview to check, then "
+        "📤 Send → ✅ Yes. I post <b>one attendance message per training</b>.",
+        "",
+        "<b>3. You choose</b> (in /settings): weekly card vs. the day before each training, "
+        "ask-first vs. fully automatic, normal list vs. by position, and whether it goes "
+        "to the team group/channel or to your DM with me (so you can forward it yourself).",
+        "",
+        "<b>4. Training cancelled?</b> /cancel → pick the date → confirm. It's skipped "
+        "everywhere. Tap it again in /cancel to restore. (Hiding the sheet column works too.)",
+        "",
+        "<b>5. Need one right now?</b> /blast → pick the training → pick the format → confirm.",
+        "",
+        "<b>6. New IC?</b> /handover @username → send them the link I give you → they tap ✅ Accept.",
+        "",
+        f"<i>Right now:</i> {escape(_next_auto_text())}",
+    ]
+    await update.effective_message.reply_text(
+        "\n".join(lines), parse_mode="HTML", disable_web_page_preview=True,
+    )
 
 
 # ──────────────────────────────────────────────────────────────
@@ -324,9 +409,8 @@ async def cmd_training(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"• Time: {time_str}\n\n"
         f"*Next step:* reply to the attendance message with `/attendance`, "
         f"or run `/attendance` to pick a session from the sheet.\n\n"
-        f"_The attendance list is auto-posted to the reminder chat at "
-        f"{ATTENDANCE_POST_HOUR:02d}:{ATTENDANCE_POST_MINUTE:02d} the day before "
-        f"(set the destination with /reminderchat)._",
+        f"Auto-send (see /settings): "
+        + re.sub(r"[_*`\[]", "", _next_auto_text()),
         parse_mode="Markdown",
     )
 
@@ -584,7 +668,7 @@ async def cmd_attendancepos(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     try:
         sessions = _sheets.get_upcoming_sessions(
-            SHEET_ID, SHEET_NAME, SHEET_CREDS, limit=ATTENDANCE_PICKER_SESSION_LIMIT
+            SHEET_ID, SHEET_NAME, SHEET_CREDS, limit=ATTENDANCE_PICKER_SESSION_LIMIT, today=_today_sgt(),
         )
     except Exception as e:
         logger.error("Sheet session fetch error: %s", e)
@@ -713,55 +797,21 @@ async def cmd_unalias(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(f"❌ No alias found for `{sheet_name}`.", parse_mode="Markdown")
 
 
+
+
 # ──────────────────────────────────────────────────────────────
-# IC — ADMIN / HANDOVER
+# IC — TEAM CHAT / HANDOVER
 # ──────────────────────────────────────────────────────────────
-
-@ic_only
-async def cmd_clear(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    mode = context.args[0].lower() if context.args else "training"
-    if mode != "training":
-        await update.message.reply_text(
-            "Usage: `/clear training` — cancel the current scheduled training",
-            parse_mode="Markdown",
-        )
-        return
-
-    keyboard = [[
-        InlineKeyboardButton("✅ Confirm", callback_data="clear_confirm_training"),
-        InlineKeyboardButton("❌ Cancel",  callback_data="clear_cancel"),
-    ]]
-    await update.message.reply_text(
-        "⚠️ Are you sure you want to *cancel the current training*?",
-        parse_mode="Markdown",
-        reply_markup=InlineKeyboardMarkup(keyboard),
-    )
-
-
-async def callback_clear(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    await query.answer()
-
-    if query.data == "clear_cancel":
-        await query.edit_message_text("❌ Cancelled.")
-        return
-
-    cleared = db.clear_active_training()
-    await query.edit_message_text(
-        "🗑️ Current training cleared. Auto-posts and IC reminders for that date are cancelled too "
-        "(recreate it with /training or /attendance if needed)."
-        if cleared else "❌ No active training to clear."
-    )
-
 
 async def cmd_reminderchat(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """
-    Set the destination for training reminders and the day-before attendance post.
+    Set the team chat that attendance posts go to.
 
     /reminderchat                       — use the chat it's run in (group, or posted in a channel)
     /reminderchat @channelname          — from a PM: target a public channel
     /reminderchat -1001234567890        — from a PM: target any chat by numeric id
 
+    Easier: /settings → 📍 Send to → pick a group/channel (Telegram's own picker).
     Channel posts have no sender, but only channel admins can post there, so
     that is authorisation enough; everywhere else requires IC/master.
     """
@@ -772,12 +822,12 @@ async def cmd_reminderchat(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await msg.reply_text("🔒 IC or master access required.")
         return
 
-    chat_id = chat.id
+    chat_id, title = chat.id, chat.title
     if context.args:
         ref = context.args[0]
         try:
             target = await context.bot.get_chat(ref if ref.startswith("@") else int(ref))
-            chat_id = target.id
+            chat_id, title = target.id, target.title
         except ValueError:
             await msg.reply_text(
                 "❌ Chat reference must be `@channelname` or a numeric id like `-1001234567890`.",
@@ -792,42 +842,38 @@ async def cmd_reminderchat(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
             return
 
-    # Save globally — the daily auto-post uses this even when no training
-    # record exists yet (it creates one from the sheet the day before).
-    db.set_setting("reminder_chat", str(chat_id))
-
-    training_row = db.get_active_training()
-    if training_row:
-        db.set_training_reminder_chat(training_row["id"], chat_id)
-    note = (
-        "Day-before attendance posts will be sent here automatically "
-        "(use /blast to send one now)."
-    )
-
     if chat_id != chat.id:
         # Prove the bot can post in the target chat before claiming success.
         try:
             await context.bot.send_message(
                 chat_id=chat_id,
-                text="🔔 This chat will now receive training reminders and attendance posts.",
+                text="🔔 This chat will now receive the training attendance posts.",
             )
         except Exception as e:
             logger.error("reminderchat: cannot post to %s: %s", chat_id, e)
             await msg.reply_text(
-                f"⚠️ Saved, but I couldn't post there: {e}\n"
+                f"⚠️ I couldn't post there: {e}\n"
                 "Add the bot to the channel as an admin with permission to post, then try again."
             )
             return
-        await msg.reply_text(
-            f"🔔 *Reminders redirected!* Check the channel for a confirmation message.\n{note}",
-            parse_mode="Markdown",
-        )
-        return
 
+    _save_team_chat(chat_id, title, user)
     await msg.reply_text(
-        f"🔔 *Reminders redirected to this chat!*\n{note}",
+        f"🔔 *Attendance posts will go to {'this chat' if chat_id == chat.id else (title or 'that chat')}.*\n"
+        "Change when/what in /settings (in your DM with me).",
         parse_mode="Markdown",
     )
+
+
+def _save_team_chat(chat_id: int, title: Optional[str], user) -> None:
+    """Store the team chat everywhere it's read, and switch destination to it."""
+    db.set_setting("reminder_chat", str(chat_id))
+    db.set_setting(SET_CHAT_TITLE, title or "")
+    db.set_setting(SET_DEST, "group")
+    training_row = db.get_active_training()
+    if training_row:
+        db.set_training_reminder_chat(training_row["id"], chat_id)
+    _log(user, "team chat set", f"{title or chat_id} ({chat_id})")
 
 
 @ic_only
@@ -840,75 +886,167 @@ async def cmd_listic(update: Update, context: ContextTypes.DEFAULT_TYPE):
     for r in rows:
         icon = "👑" if r["role"] == "master" else "🔑"
         tag  = f"@{r['username']}" if r["username"] else f"ID: {r['user_id']}"
-        lines.append(f"{icon} {tag} — {r['role']}")
+        lines.append(f"{icon} {tag} — {'main IC' if r['role'] == 'master' else 'IC'}")
     await update.message.reply_text("\n".join(lines), parse_mode="Markdown")
+
+
+_USERNAME_RE = re.compile(r"^[A-Za-z0-9_]{4,32}$")
+
+
+async def _handover_prompt(update: Update, context: ContextTypes.DEFAULT_TYPE, adding: bool):
+    """Shared by /handover (IC) and /addic (master): confirm before creating the pending handover."""
+    if not context.args:
+        cmd = "addic" if adding else "handover"
+        await update.message.reply_text(
+            f"Usage: `/{cmd} @username`\n"
+            "They'll get a link to tap — no codes to type.",
+            parse_mode="Markdown",
+        )
+        return
+    username = context.args[0].lstrip("@")
+    if not _USERNAME_RE.match(username):
+        await update.message.reply_text("❌ That doesn't look like a Telegram username.")
+        return
+
+    role = db.get_role(update.effective_user.id)
+    if role == "master":
+        effect = f"@{escape(username)} becomes an IC. You keep main IC access, other ICs stay."
+    else:
+        effect = (f"@{escape(username)} becomes IC and <b>current ICs lose access</b> "
+                  "once they accept (the main IC keeps theirs).")
+    keyboard = InlineKeyboardMarkup([[
+        InlineKeyboardButton("✅ Yes, continue", callback_data=f"ho_yes_{username}"),
+        InlineKeyboardButton("❌ Cancel",        callback_data="ho_no"),
+    ]])
+    await update.message.reply_text(
+        f"🔑 <b>Hand IC to @{escape(username)}?</b>\n\n{effect}",
+        parse_mode="HTML", reply_markup=keyboard,
+    )
 
 
 @ic_only
 async def cmd_handover(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """
-    Initiate handover to a new IC.
-    The target user must DM the bot and type /acceptic to confirm.
-    (Telegram bots can't look up a user ID from a username alone — 
-    they need to message the bot first.)
-    """
-    if not context.args:
-        await update.message.reply_text("Usage: `/handover @username`", parse_mode="Markdown")
+    """Start a handover: confirm, then share a t.me link the new IC taps to accept."""
+    await _handover_prompt(update, context, adding=False)
+
+
+@master_only
+async def cmd_addic(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Master: add another IC without removing the existing ones."""
+    await _handover_prompt(update, context, adding=True)
+
+
+async def _send_accept_card(update: Update):
+    """Show the incoming IC an Accept/Decline card for their pending handover."""
+    user = update.effective_user
+    if not user.username:
+        await update.effective_message.reply_text(
+            "❌ You need a Telegram username to become an IC.\n"
+            "Set one in Telegram Settings → Edit Profile, then tap the link again."
+        )
         return
-
-    new_username = context.args[0].lstrip("@")
-    from_user    = update.effective_user
-    from_role    = db.get_role(from_user.id)
-
-    db.set_pending_handover(new_username, from_user.id, from_role)
-
-    await update.message.reply_text(
-        f"⏳ *Handover pending for @{new_username}*\n\n"
-        f"Ask them to DM this bot and type `/acceptic` to confirm.\n"
-        f"Until they accept, you still have IC access.",
-        parse_mode="Markdown",
+    pending = db.get_pending_handover(user.username)
+    if not pending:
+        await update.effective_message.reply_text(
+            "❌ No pending handover for your username.\n"
+            "Ask the current IC to run /handover @yourusername and send you the link."
+        )
+        return
+    from_name = _username_for(pending["from_user_id"])
+    keyboard = InlineKeyboardMarkup([[
+        InlineKeyboardButton("✅ Accept IC role", callback_data="ho_accept"),
+        InlineKeyboardButton("❌ Decline",        callback_data="ho_decline"),
+    ]])
+    await update.effective_message.reply_text(
+        f"🔑 <b>{escape(from_name)} wants to make you an IC</b> for smuHBLogs.\n\n"
+        "ICs send the weekly attendance and manage trainings. Accept?",
+        parse_mode="HTML", reply_markup=keyboard,
     )
 
 
 async def cmd_acceptic(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Called by the incoming IC to confirm handover."""
-    user = update.effective_user
-    if not user.username:
-        await update.message.reply_text(
-            "❌ You need a Telegram username to accept IC access.\n"
-            "Set one in Telegram Settings → Edit Profile."
+    """Called by the incoming IC — shows the Accept/Decline card."""
+    await _send_accept_card(update)
+
+
+async def callback_handover(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """ho_yes_<username> / ho_no (outgoing IC) and ho_accept / ho_decline (incoming IC)."""
+    query = update.callback_query
+    user  = query.from_user
+    data  = query.data or ""
+
+    if data in ("ho_accept", "ho_decline"):
+        await query.answer()
+        pending = db.get_pending_handover(user.username) if user.username else None
+        if not pending:
+            await _safe_edit(query, "❌ This handover is no longer pending.")
+            return
+        from_id = pending["from_user_id"]
+        if data == "ho_decline":
+            db.delete_pending_handover(user.username)
+            _log(user, "IC handover declined")
+            await _safe_edit(query, "❌ Declined. Nothing changed.")
+            await _try_dm(context.bot, from_id, f"ℹ️ @{user.username} declined the IC handover.")
+            return
+
+        removed = []
+        if pending["from_role"] == "ic":
+            removed = [r["user_id"] for r in db.list_auth() if r["role"] == "ic"]
+            db.clear_ics()
+        db.set_ic(user.id, user.username)
+        db.delete_pending_handover(user.username)
+        _log(user, "became IC", f"handed over by {_username_for(from_id)}")
+        for uid in removed:
+            if uid != user.id:
+                await _set_commands_for(context.bot, uid, None)
+        await _set_commands_for(context.bot, user.id, "ic")
+        await _safe_edit(
+            query,
+            "✅ <b>You're now an IC!</b>\n\nTap /start to see what you can do, or /guide for the 1-minute tour.",
         )
+        await _try_dm(context.bot, from_id, f"✅ @{user.username} accepted — they're now an IC.")
         return
 
-    pending = db.get_pending_handover(user.username)
-    if not pending:
-        await update.message.reply_text(
-            "❌ No pending handover for your username.\n"
-            "Ask the current IC to run `/handover @yourusername`."
-        )
+    if not db.is_ic_or_master(user.id):
+        await query.answer("🔒 IC or master access required.", show_alert=True)
+        return
+    await query.answer()
+
+    if data == "ho_no":
+        await _safe_edit(query, "❌ Cancelled.")
         return
 
-    # If current IC is handing over (not master), clear old ICs first
-    if pending["from_role"] == "ic":
-        db.clear_ics()
-
-    db.set_ic(user.id, user.username)
-    db.delete_pending_handover(user.username)
-
-    await update.message.reply_text(
-        f"✅ *You're now IC for smuHBLogs!*\n\n"
-        f"Type /start to see all your commands.",
-        parse_mode="Markdown",
+    username = data.removeprefix("ho_yes_")
+    if not _USERNAME_RE.match(username):
+        await _safe_edit(query, "❌ Invalid username.")
+        return
+    role = db.get_role(user.id)
+    db.set_pending_handover(username, user.id, role)
+    _log(user, "IC handover started", f"to @{username}")
+    link = f"https://t.me/{context.bot.username}?start=acceptic"
+    await _safe_edit(
+        query,
+        f"⏳ <b>Ready for @{escape(username)}</b>\n\n"
+        f"Send them this link:\n{link}\n\n"
+        "They tap it → <b>Start</b> → <b>✅ Accept</b>. I'll tell you when they do.\n"
+        "<i>Until then nothing changes.</i>",
     )
 
 
 @master_only
 async def cmd_removeic(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not context.args:
-        await update.message.reply_text("Usage: `/removeic @username`", parse_mode="Markdown")
+        await update.message.reply_text(
+            "Usage: `/removeic @username` (or use /admin → 👥 ICs)", parse_mode="Markdown",
+        )
         return
     username = context.args[0].lstrip("@")
+    uid = next((r["user_id"] for r in db.list_auth()
+                if r["role"] == "ic" and (r["username"] or "").lower() == username.lower()), None)
     if db.remove_ic_by_username(username):
+        _log(update.effective_user, "IC removed", f"@{username}")
+        if uid:
+            await _set_commands_for(context.bot, uid, None)
         await update.message.reply_text(
             f"✅ Removed IC access for *@{username}*.",
             parse_mode="Markdown",
@@ -1061,68 +1199,72 @@ async def cmd_sheetattendance(update: Update, context: ContextTypes.DEFAULT_TYPE
     await update.message.reply_text("\n".join(lines), parse_mode="Markdown")
 
 
-async def _auto_attendance_job(context: ContextTypes.DEFAULT_TYPE) -> None:
-    """
-    Run daily at ATTENDANCE_POST_TIME SGT and, when training is tomorrow, post
-    the attendance message to the configured reminder chat exactly once.
-    """
-    if not _sheets_enabled:
-        return
 
-    # Don't fire before the scheduled time — the startup catch-up run would
-    # otherwise post early after every deploy/restart.
-    now_sgt = datetime.now(SGT)
-    if (now_sgt.hour, now_sgt.minute) < (ATTENDANCE_POST_HOUR, ATTENDANCE_POST_MINUTE):
-        return
+# ──────────────────────────────────────────────────────────────
+# SHARED HELPERS — settings, destination, activity log
+# ──────────────────────────────────────────────────────────────
 
-    tomorrow = datetime.now(SGT).date() + timedelta(days=1)
-    date_str = tomorrow.strftime("%d/%m/%Y")
+def escape(text) -> str:
+    """HTML-escape for Telegram (quotes left alone — they don't need it)."""
+    return _html.escape(str(text), quote=False)
 
-    training_row = db.get_training_by_date(date_str)
-    training = dict(training_row) if training_row else None
 
-    if training and training.get("attendance_pos_sent_at"):
-        return  # already posted for tomorrow
+def _cfg(key: str) -> str:
+    """A runtime setting, falling back to its default."""
+    val = db.get_setting(key)
+    return val if val else _DEFAULTS.get(key, "")
 
-    if db.get_setting(AUTO_POST_SKIP_KEY) == date_str:
-        logger.info("Auto-attendance for %s skipped: an IC declined it.", date_str)
-        return
 
-    if not training:
-        if db.has_cleared_training(date_str):
-            return  # training was cancelled via /clear — stay silent
-        # No DB record yet — look for tomorrow's session in the sheet and
-        # create one, so the post goes out without any manual setup.
-        default_chat = _default_reminder_chat()
-        if not default_chat:
-            return  # nowhere to post; /reminderchat has never been run
-        try:
-            sheet_data = _sheets.get_attendance(SHEET_ID, SHEET_NAME, SHEET_CREDS, tomorrow)
-        except Exception as e:
-            logger.warning("Auto-attendance sheet check failed: %s", e)
-            return
-        if sheet_data is None:
-            return  # no session scheduled tomorrow
-        db.create_training(
-            date_str,
-            sheet_data.get("venue") or "TBC",
-            sheet_data.get("time") or "TBC",
-            reminder_chat_id=default_chat,
+def _cfg_time(key: str) -> tuple[int, int]:
+    try:
+        hour, minute = (int(p) for p in _cfg(key).split(":"))
+        if 0 <= hour <= 23 and 0 <= minute <= 59:
+            return hour, minute
+    except ValueError:
+        pass
+    hour, minute = (int(p) for p in _DEFAULTS[key].split(":"))
+    return hour, minute
+
+
+def _hhmm(key: str) -> str:
+    hour, minute = _cfg_time(key)
+    return f"{hour:02d}:{minute:02d}"
+
+
+def _who(user) -> str:
+    if user is None:
+        return "🤖 bot"
+    return f"@{user.username}" if getattr(user, "username", None) else (user.first_name or str(user.id))
+
+
+def _log(user, action: str, detail: str = "") -> None:
+    """Write to the activity log the main IC sees in /admin. Never raises."""
+    logger.info("[activity] %s — %s %s", _who(user), action, detail)
+    try:
+        db.log_event(
+            datetime.now(SGT).strftime("%Y-%m-%d %H:%M"),
+            user.id if user else None, _who(user), action, detail,
         )
-        training = dict(db.get_training_by_date(date_str))
-        logger.info("Auto-created training for %s from the sheet.", date_str)
+    except Exception as e:
+        logger.error("Activity log write failed: %s", e)
 
-    ok, detail = await _send_attendance_post(context.bot, training)
-    if not ok:
-        logger.info("Auto-attendance skipped: %s", detail)
-        return
 
-    db.mark_attendance_pos_sent(training["id"])
-    logger.info("Posted day-before attendance for training #%s", training["id"])
+def _int_or_none(val) -> Optional[int]:
+    try:
+        return int(val) if val else None
+    except ValueError:
+        return None
+
+
+def _username_for(user_id) -> str:
+    for r in db.list_auth():
+        if r["user_id"] == user_id and r["username"]:
+            return f"@{r['username']}"
+    return "the main IC" if user_id == MASTER_ID else f"user {user_id}"
 
 
 def _default_reminder_chat() -> Optional[int]:
-    """The globally configured reminder chat id (set by /reminderchat), if any."""
+    """The team chat id (set via /settings or /reminderchat), if any."""
     val = db.get_setting("reminder_chat")
     try:
         return int(val) if val else None
@@ -1131,97 +1273,281 @@ def _default_reminder_chat() -> Optional[int]:
         return None
 
 
-async def _send_attendance_post(bot_obj, training: dict) -> tuple[bool, str]:
-    """
-    Fetch sheet attendance for the training's date and post the normal
-    attendance message to its reminder chat (falling back to the global
-    default). Returns (ok, failure_reason). Used by the daily job.
-    """
-    chat_id = training.get("reminder_chat_id") or _default_reminder_chat()
-    if not chat_id:
-        return False, "no reminder chat set — run /reminderchat first"
+def _team_chat_label() -> str:
+    chat = _default_reminder_chat()
+    if not chat:
+        return "⚠️ no team chat set"
+    title = db.get_setting(SET_CHAT_TITLE)
+    return f"👥 {title}" if title else f"👥 chat {chat}"
 
-    try:
-        training_date = datetime.strptime(training["date"], "%d/%m/%Y").date()
-    except ValueError:
-        return False, f"couldn't parse training date {training['date']!r}"
 
+def _dest_for(presser_id: Optional[int]) -> tuple[Optional[int], str]:
+    """
+    (chat_id, label) attendance messages go to. In DM mode that's the DM of
+    whoever tapped Send (presser_id), or — for automatic sends — the IC who
+    picked DM mode in /settings.
+    """
+    if _cfg(SET_DEST) == "dm":
+        if presser_id:
+            return presser_id, "💬 your DM with me"
+        uid = _int_or_none(db.get_setting(SET_DEST_DM)) or MASTER_ID
+        return uid, f"💬 {_username_for(uid)}'s DM with me"
+    return _default_reminder_chat(), _team_chat_label()
+
+
+def _dest_label_generic() -> str:
+    if _cfg(SET_DEST) == "dm":
+        return "💬 DM with me (whoever taps Send) — forward it yourself"
+    return _team_chat_label()
+
+
+def _fmt_label(fmt: Optional[str] = None) -> str:
+    return "🧩 By position" if (fmt or _cfg(SET_FORMAT)) == "pos" else "📋 Normal list"
+
+
+def _ic_targets() -> list[int]:
+    """Who gets the scheduled DMs: every IC, or the master if there are none."""
+    rows = db.list_auth()
+    targets = [r["user_id"] for r in rows if r["role"] == "ic"]
+    return targets or [r["user_id"] for r in rows if r["role"] == "master"]
+
+
+async def _try_dm(bot_obj, user_id: int, text: str, **kwargs) -> bool:
     try:
-        sheet_data = _sheets.get_attendance(SHEET_ID, SHEET_NAME, SHEET_CREDS, training_date)
+        await bot_obj.send_message(chat_id=user_id, text=text, **kwargs)
+        return True
     except Exception as e:
-        logger.error("Attendance post: sheet fetch failed: %s", e)
-        return False, f"couldn't read sheet: {e}"
+        # Telegram only lets bots DM users who have messaged them first.
+        logger.warning("DM to %s failed: %s", user_id, e)
+        return False
+
+
+async def _safe_edit(query, text: str, markup=None, html: bool = True) -> None:
+    """edit_message_text that ignores 'message is not modified'."""
+    try:
+        await query.edit_message_text(
+            text, parse_mode="HTML" if html else None,
+            reply_markup=markup, disable_web_page_preview=True,
+        )
+    except BadRequest as e:
+        if "not modified" not in str(e).lower():
+            raise
+
+
+def _fmt_day(d: date) -> str:
+    return d.strftime("%a %-d %b")
+
+
+def _coming_count(sheet_data: dict) -> int:
+    return sum(1 for p in sheet_data["attendance"].values() if p.get("status") in ("present", "late"))
+
+
+def _ensure_training(sheet_data: dict) -> dict:
+    """The scheduled training record for this sheet session, created if missing."""
+    date_str = sheet_data["date"].strftime("%d/%m/%Y")
+    row = db.get_training_by_date(date_str)
+    if not row:
+        db.create_training(date_str, sheet_data.get("venue") or "TBC", sheet_data.get("time") or "TBC")
+        row = db.get_training_by_date(date_str)
+    return dict(row)
+
+
+def _load_positions() -> dict:
+    try:
+        return _sheets.get_positions(SHEET_ID, SHEET_POSITIONS_NAME, SHEET_CREDS)
+    except Exception as e:
+        logger.warning("Positions fetch failed: %s", e)
+        return {}
+
+
+def _build_msg(sheet_data: dict, training: Optional[dict], fmt: str, positions: dict) -> str:
+    """The attendance message in the chosen format (also saves attendance to the DB)."""
+    att_msg, _ = _build_attendance_msgs(sheet_data, training)
+    return _build_attendancepos_msg(sheet_data, positions) if fmt == "pos" else att_msg
+
+
+def _today_sgt() -> date:
+    return datetime.now(SGT).date()
+
+
+def _next_weekly_run(now: datetime) -> datetime:
+    day = int(_cfg(SET_WEEK_DAY))
+    hour, minute = _cfg_time(SET_WEEK_TIME)
+    run = datetime.combine(now.date(), datetime.min.time(), tzinfo=SGT).replace(hour=hour, minute=minute)
+    run += timedelta(days=(day - now.weekday()) % 7)
+    done_key = _week_key(run.date() + timedelta(days=1))
+    if run <= now and (run.date() != now.date() or db.get_setting(WEEKLY_DONE_KEY) == done_key):
+        run += timedelta(days=7)
+    return run
+
+
+def _next_auto_text() -> str:
+    mode = _cfg(SET_SCHEDULE)
+    ask  = _cfg(SET_SEND_MODE) == "ask"
+    if mode == "off":
+        return "Nothing — automatic sending is off (use /week or /blast)."
+    if mode == "daily":
+        how = (f"ICs get a heads-up at {_hhmm(SET_HEADS_TIME)}, then it's posted at "
+               f"{_hhmm(SET_POST_TIME)}" if ask else f"posted automatically at {_hhmm(SET_POST_TIME)}")
+        return f"The day before each training: {how} → {_dest_label_generic()}."
+    run = _next_weekly_run(datetime.now(SGT))
+    how = "ICs get a card to confirm" if ask else "next week's attendance is sent automatically"
+    return f"{run.strftime('%a %-d %b, %H:%M')}: {how} → {_dest_label_generic()}."
+
+
+# Retry throttle for scheduled jobs after a sheet error (in-memory).
+_RETRY_AT: dict[str, datetime] = {}
+
+
+def _throttled(name: str, now: datetime) -> bool:
+    t = _RETRY_AT.get(name)
+    return bool(t and now < t)
+
+
+def _retry_later(name: str, now: datetime, minutes: int = 10) -> None:
+    _RETRY_AT[name] = now + timedelta(minutes=minutes)
+
+
+# ──────────────────────────────────────────────────────────────
+# SCHEDULER — one tick a minute decides what (if anything) is due
+# ──────────────────────────────────────────────────────────────
+
+async def _scheduler_tick(context: ContextTypes.DEFAULT_TYPE) -> None:
+    """
+    Runs every minute. Times/modes live in the settings table so they can be
+    changed in-bot without a redeploy. Each job is gated by its time and a
+    "done for this date/week" marker, so restarts catch up but never repeat.
+    """
+    if not _sheets_enabled:
+        return
+    now  = datetime.now(SGT)
+    mode = _cfg(SET_SCHEDULE)
+    try:
+        if mode == "weekly":
+            await _weekly_job(context.bot, now)
+        elif mode == "daily":
+            if _cfg(SET_SEND_MODE) == "ask":
+                await _ic_reminder_job(context.bot, now)
+            await _auto_attendance_job(context.bot, now)
+    except Exception as e:
+        logger.error("Scheduler tick failed: %s", e, exc_info=True)
+
+
+async def _auto_attendance_job(bot_obj, now: datetime) -> None:
+    """Daily mode: at the post time, send tomorrow's attendance once."""
+    hour, minute = _cfg_time(SET_POST_TIME)
+    if (now.hour, now.minute) < (hour, minute):
+        return
+
+    tomorrow = now.date() + timedelta(days=1)
+    date_str = tomorrow.strftime("%d/%m/%Y")
+    if db.get_setting(DAILY_DONE_KEY) == date_str or _throttled("daily", now):
+        return
+
+    def _done():
+        db.set_setting(DAILY_DONE_KEY, date_str)
+
+    if db.has_cleared_training(date_str):
+        _done()
+        return  # cancelled via /cancel — stay silent
+    if db.get_setting(AUTO_POST_SKIP_KEY) == date_str:
+        _done()
+        _log(None, "day-before post skipped", f"{date_str}: an IC tapped No")
+        return
+    row = db.get_training_by_date(date_str)
+    if row and dict(row).get("attendance_pos_sent_at"):
+        _done()
+        return  # already sent (weekly card, /blast or an earlier run)
+
+    try:
+        sheet_data = _sheets.get_attendance(SHEET_ID, SHEET_NAME, SHEET_CREDS, tomorrow)
+    except Exception as e:
+        logger.warning("Auto-attendance sheet check failed: %s", e)
+        _retry_later("daily", now)
+        return
     if sheet_data is None:
-        return False, f"no column for {training['date']} in the sheet"
+        _done()
+        return  # no (visible) session tomorrow
 
-    if not any(
-        parsed.get("status") in ("present", "late")
-        for parsed in sheet_data["attendance"].values()
-    ):
-        return False, f"nobody is marked as coming on {training['date']} yet"
+    training = _ensure_training(sheet_data)
+    ok, detail = await _send_attendance_post(bot_obj, training, sheet_data)
+    _done()
+    if ok:
+        _log(None, "day-before post sent", f"{_fmt_day(tomorrow)} → {detail}")
+    else:
+        _log(None, "day-before post NOT sent", f"{_fmt_day(tomorrow)}: {detail}")
 
-    out_msg, _ = _build_attendance_msgs(sheet_data, training)
+
+async def _send_attendance_post(bot_obj, training: dict, sheet_data: Optional[dict] = None) -> tuple[bool, str]:
+    """
+    Post one training's attendance to the configured destination in the
+    configured format and mark it sent. Returns (ok, dest label or reason).
+    """
+    chat_id, label = _dest_for(None)
+    if not chat_id:
+        return False, "no team chat set — open /settings → Send to"
+
+    if sheet_data is None:
+        try:
+            training_date = datetime.strptime(training["date"], "%d/%m/%Y").date()
+        except ValueError:
+            return False, f"couldn't parse training date {training['date']!r}"
+        try:
+            sheet_data = _sheets.get_attendance(SHEET_ID, SHEET_NAME, SHEET_CREDS, training_date)
+        except Exception as e:
+            logger.error("Attendance post: sheet fetch failed: %s", e)
+            return False, f"couldn't read sheet: {e}"
+        if sheet_data is None:
+            return False, f"no column for {training['date']} in the sheet"
+
+    if not _coming_count(sheet_data):
+        return False, "nobody is marked as coming yet"
+
+    fmt = _cfg(SET_FORMAT)
+    out_msg = _build_msg(sheet_data, training, fmt, _load_positions() if fmt == "pos" else {})
     try:
         await bot_obj.send_message(chat_id=chat_id, text=out_msg)
     except Exception as e:
         logger.error("Attendance post to chat %s failed: %s", chat_id, e)
-        return False, f"couldn't post to the reminder chat: {e}"
-    return True, ""
+        return False, f"couldn't post to {label}: {e}"
+    db.mark_attendance_pos_sent(training["id"])
+    return True, label
 
 
-async def _ic_reminder_job(context: ContextTypes.DEFAULT_TYPE) -> None:
-    """
-    Run daily at IC_REMINDER_TIME SGT. When training is tomorrow, DM each IC
-    (falling back to the master if there are none) a heads-up, once per day.
-    """
-    if not _sheets_enabled:
+async def _ic_reminder_job(bot_obj, now: datetime) -> None:
+    """Daily + ask mode: the morning before, DM ICs a heads-up with Yes/No buttons."""
+    hour, minute = _cfg_time(SET_HEADS_TIME)
+    if (now.hour, now.minute) < (hour, minute):
         return
 
-    now_sgt = datetime.now(SGT)
-    if (now_sgt.hour, now_sgt.minute) < (IC_REMINDER_HOUR, IC_REMINDER_MINUTE):
-        return
-
-    tomorrow = now_sgt.date() + timedelta(days=1)
+    tomorrow = now.date() + timedelta(days=1)
     date_str = tomorrow.strftime("%d/%m/%Y")
-
-    if db.get_setting("ic_reminder_sent_for") == date_str:
+    if db.get_setting(IC_REMINDER_KEY) == date_str or _throttled("heads", now):
         return
 
-    training_row = db.get_training_by_date(date_str)
-    if not training_row and db.has_cleared_training(date_str):
-        return  # training was cancelled via /clear — stay silent
-
-    # The sheet is the source of truth: even with a DB record, no column for
-    # tomorrow means the session was removed/cancelled — and the auto-post
-    # this reminder announces couldn't run without the sheet either.
+    if db.has_cleared_training(date_str):
+        db.set_setting(IC_REMINDER_KEY, date_str)
+        return
     try:
         sheet_data = _sheets.get_attendance(SHEET_ID, SHEET_NAME, SHEET_CREDS, tomorrow)
     except Exception as e:
         logger.warning("IC reminder sheet check failed: %s", e)
+        _retry_later("heads", now)
         return
+    db.set_setting(IC_REMINDER_KEY, date_str)
     if sheet_data is None:
         return  # no session in the sheet tomorrow
 
-    if training_row:
-        venue, time_str = training_row["venue"], training_row["report_time"]
-    else:
-        venue, time_str = sheet_data.get("venue"), sheet_data.get("time")
-
-    auth_rows = db.list_auth()
-    targets = [r["user_id"] for r in auth_rows if r["role"] == "ic"]
-    if not targets:
-        targets = [r["user_id"] for r in auth_rows if r["role"] == "master"]
-    if not targets:
-        return
-
+    row = db.get_training_by_date(date_str)
+    venue    = (row["venue"] if row else None) or sheet_data.get("venue") or "TBC"
+    time_str = (row["report_time"] if row else None) or sheet_data.get("time") or "TBC"
     msg = (
-        f"⚠️ *Training tomorrow!*\n"
-        f"📅 {date_str} · {venue or 'TBC'} · {time_str or 'TBC'}\n\n"
-        f"The attendance list will be auto-posted to the channel at "
-        f"{ATTENDANCE_POST_HOUR:02d}:{ATTENDANCE_POST_MINUTE:02d}.\n"
-        f"• /blast — post it now (normal or by position)\n"
-        f"• /attendancepos — preview grouped by position\n\n"
-        f"*Should I send it?* (no answer = it goes out as usual)"
+        f"⚠️ <b>Training tomorrow!</b>\n"
+        f"📅 {_fmt_day(tomorrow)} · {escape(venue)} · {escape(time_str)} "
+        f"— {_coming_count(sheet_data)} coming so far\n\n"
+        f"I'll post the attendance ({_fmt_label()}) to {escape(_dest_label_generic())} "
+        f"at {_hhmm(SET_POST_TIME)}.\n\n"
+        f"<b>Should I send it?</b> (no answer = it goes out as usual)"
     )
     date_key = tomorrow.strftime("%Y%m%d")
     keyboard = InlineKeyboardMarkup([[
@@ -1229,19 +1555,9 @@ async def _ic_reminder_job(context: ContextTypes.DEFAULT_TYPE) -> None:
         InlineKeyboardButton("❌ No",  callback_data=f"autopost_no_{date_key}"),
     ]])
     sent = 0
-    for uid in targets:
-        try:
-            await context.bot.send_message(
-                chat_id=uid, text=msg, parse_mode="Markdown", reply_markup=keyboard,
-            )
-            sent += 1
-        except Exception as e:
-            # Telegram only lets bots DM users who have messaged them first.
-            logger.warning("IC reminder DM to %s failed: %s", uid, e)
-
-    if sent:
-        db.set_setting("ic_reminder_sent_for", date_str)
-        logger.info("IC training reminder sent to %d user(s) for %s.", sent, date_str)
+    for uid in _ic_targets():
+        sent += await _try_dm(bot_obj, uid, msg, parse_mode="HTML", reply_markup=keyboard)
+    _log(None, "IC heads-up sent", f"{_fmt_day(tomorrow)} to {sent} IC(s)")
 
 
 async def callback_autopost(update: Update, _context: ContextTypes.DEFAULT_TYPE):
@@ -1271,17 +1587,14 @@ async def callback_autopost(update: Update, _context: ContextTypes.DEFAULT_TYPE)
 
     training_row = db.get_training_by_date(date_str)
     if training_row and dict(training_row).get("attendance_pos_sent_at"):
-        await query.edit_message_text(
-            f"ℹ️ The attendance for {date_str} has already been posted.",
-        )
+        await query.edit_message_text(f"ℹ️ The attendance for {date_str} has already been posted.")
         return
 
-    post_time = f"{ATTENDANCE_POST_HOUR:02d}:{ATTENDANCE_POST_MINUTE:02d}"
+    post_time = _hhmm(SET_POST_TIME)
     user = query.from_user
-    who = f"@{user.username}" if user.username else user.first_name
     if choice == "no":
         db.set_setting(AUTO_POST_SKIP_KEY, date_str)
-        logger.info("Auto-post for %s declined by %s (%s).", date_str, who, user.id)
+        _log(user, "tapped No on heads-up", date_str)
         await query.edit_message_text(
             f"❌ Got it — the {post_time} attendance post for {date_str} won't be sent.\n"
             f"Use /blast if you want to send it manually later."
@@ -1290,32 +1603,39 @@ async def callback_autopost(update: Update, _context: ContextTypes.DEFAULT_TYPE)
 
     if db.get_setting(AUTO_POST_SKIP_KEY) == date_str:
         db.set_setting(AUTO_POST_SKIP_KEY, "")
-    logger.info("Auto-post for %s confirmed by %s (%s).", date_str, who, user.id)
+    _log(user, "tapped Yes on heads-up", date_str)
+    if db.get_setting(DAILY_DONE_KEY) == date_str:
+        await query.edit_message_text(
+            f"ℹ️ The {post_time} post time has already passed — use /blast to send it now."
+        )
+        return
     await query.edit_message_text(
         f"✅ Confirmed — the attendance for {date_str} will be posted at {post_time}."
     )
 
 
+# ──────────────────────────────────────────────────────────────
+# IC — /blast (one session, now)
+# ──────────────────────────────────────────────────────────────
+
 @ic_only
 async def cmd_blast(update: Update, _context: ContextTypes.DEFAULT_TYPE):
     """
-    Manually send an attendance message to the reminder chat/channel.
-    Step 1: pick which upcoming session. Step 2: pick the message type.
+    Manually send one training's attendance now.
+    Step 1: pick the session. Step 2: pick the message type. Step 3: confirm.
     """
     if not _sheets_enabled:
         await update.message.reply_text("❌ Google Sheets integration is not enabled.")
         return
-    if not _default_reminder_chat() and not db.get_active_training():
+    if not _dest_for(update.effective_user.id)[0]:
         await update.message.reply_text(
-            "❌ No reminder chat set. Run `/reminderchat` in the channel "
-            "(or `/reminderchat @channel` here) first.",
-            parse_mode="Markdown",
+            "❌ No team chat set yet. Open /settings → 📍 Send to and pick one."
         )
         return
 
     try:
         sessions = _sheets.get_upcoming_sessions(
-            SHEET_ID, SHEET_NAME, SHEET_CREDS, limit=ATTENDANCE_PICKER_SESSION_LIMIT
+            SHEET_ID, SHEET_NAME, SHEET_CREDS, limit=ATTENDANCE_PICKER_SESSION_LIMIT, today=_today_sgt(),
         )
     except Exception as e:
         logger.error("Sheet session fetch error in /blast: %s", e)
@@ -1330,9 +1650,10 @@ async def cmd_blast(update: Update, _context: ContextTypes.DEFAULT_TYPE):
         label         = s["date"].strftime("%-d %b") + f"  ·  {s['venue']}  ·  {s['time']}"
         callback_data = f"blast_pick_{s['date'].strftime('%d%m%Y')}"
         keyboard.append([InlineKeyboardButton(label, callback_data=callback_data)])
+    keyboard.append([InlineKeyboardButton("✖️ Close", callback_data="blast_no")])
 
     await update.message.reply_text(
-        "Which training do you want to blast?",
+        "Which training do you want to send now?",
         reply_markup=InlineKeyboardMarkup(keyboard),
     )
 
@@ -1349,15 +1670,15 @@ async def callback_blast_pick(update: Update, _context: ContextTypes.DEFAULT_TYP
     keyboard = [[
         InlineKeyboardButton("📋 Normal",      callback_data=f"blast_type_{date_str}_norm"),
         InlineKeyboardButton("🧩 By position", callback_data=f"blast_type_{date_str}_pos"),
-    ]]
+    ], [InlineKeyboardButton("✖️ Close", callback_data="blast_no")]]
     await query.edit_message_text(
         "What type of attendance message?",
         reply_markup=InlineKeyboardMarkup(keyboard),
     )
 
 
-async def callback_blast_type(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    """Final step of /blast: build the chosen message and send it to the reminder chat."""
+async def callback_blast_type(update: Update, _context: ContextTypes.DEFAULT_TYPE):
+    """Step 3 of /blast: confirm before sending."""
     query = update.callback_query
     if not db.is_ic_or_master(query.from_user.id):
         await query.answer("🔒 IC or master access required.", show_alert=True)
@@ -1373,24 +1694,51 @@ async def callback_blast_type(update: Update, context: ContextTypes.DEFAULT_TYPE
     except ValueError:
         await query.edit_message_text("❌ Invalid date.")
         return
+    _, label = _dest_for(query.from_user.id)
+    keyboard = InlineKeyboardMarkup([[
+        InlineKeyboardButton("✅ Yes, send", callback_data=f"blast_go_{m.group(1)}_{m.group(2)}"),
+        InlineKeyboardButton("❌ Cancel",    callback_data="blast_no"),
+    ]])
+    await _safe_edit(
+        query,
+        f"📤 Send the <b>{_fmt_label(m.group(2))}</b> attendance for "
+        f"<b>{_fmt_day(target_date)}</b> to <b>{escape(label)}</b> now?",
+        keyboard,
+    )
+
+
+async def callback_blast_go(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Final step of /blast: build the chosen message and send it."""
+    query = update.callback_query
+    if not db.is_ic_or_master(query.from_user.id):
+        await query.answer("🔒 IC or master access required.", show_alert=True)
+        return
+    await query.answer()
+
+    if query.data == "blast_no":
+        await query.edit_message_text("❌ Cancelled — nothing sent.")
+        return
+    m = re.match(r"^blast_go_(\d{8})_(norm|pos)$", query.data)
+    if not m:
+        await query.edit_message_text("❌ Invalid selection.")
+        return
+    try:
+        target_date = datetime.strptime(m.group(1), "%d%m%Y").date()
+    except ValueError:
+        await query.edit_message_text("❌ Invalid date.")
+        return
     msg_type = m.group(2)
 
-    date_for_db  = target_date.strftime("%d/%m/%Y")
-    training_row = db.get_training_by_date(date_for_db)
-    training     = dict(training_row) if training_row else None
-    chat_id      = (training or {}).get("reminder_chat_id") or _default_reminder_chat()
+    chat_id, label = _dest_for(query.from_user.id)
     if not chat_id:
-        await query.edit_message_text(
-            "❌ No reminder chat set. Run /reminderchat in the channel "
-            "(or /reminderchat @channel here) first."
-        )
+        await query.edit_message_text("❌ No team chat set yet. Open /settings → 📍 Send to.")
         return
 
     await query.edit_message_text(f"⏳ Fetching sheet for {target_date.strftime('%-d %b %Y')}…")
     try:
         sheet_data = _sheets.get_attendance(SHEET_ID, SHEET_NAME, SHEET_CREDS, target_date)
     except Exception as e:
-        logger.error("Sheet fetch error in blast_type: %s", e)
+        logger.error("Sheet fetch error in blast_go: %s", e)
         await query.edit_message_text(f"❌ Couldn't read sheet: {e}")
         return
     if sheet_data is None:
@@ -1398,63 +1746,948 @@ async def callback_blast_type(update: Update, context: ContextTypes.DEFAULT_TYPE
             f"❌ No column for {target_date.strftime('%-d %b %Y')} found in the sheet."
         )
         return
-    if not any(
-        p.get("status") in ("present", "late")
-        for p in sheet_data["attendance"].values()
-    ):
+    if not _coming_count(sheet_data):
         await query.edit_message_text("❌ Nobody is marked as coming in the sheet yet.")
         return
 
     try:
-        if msg_type == "pos":
-            try:
-                positions = _sheets.get_positions(SHEET_ID, SHEET_POSITIONS_NAME, SHEET_CREDS)
-            except Exception as e:
-                logger.warning("Blast: positions fetch failed: %s", e)
-                positions = {}
-            out_msg = _build_attendancepos_msg(sheet_data, positions)
-        else:
-            out_msg, _ = _build_attendance_msgs(sheet_data, training)
-
+        training = _ensure_training(sheet_data)
+        out_msg  = _build_msg(sheet_data, training, msg_type,
+                              _load_positions() if msg_type == "pos" else {})
         await context.bot.send_message(chat_id=chat_id, text=out_msg)
+        db.mark_attendance_pos_sent(training["id"])
     except Exception as e:
         logger.error("Blast post to chat %s failed: %s", chat_id, e, exc_info=True)
+        _log(query.from_user, "blast FAILED", f"{_fmt_day(target_date)}: {e}")
         await query.edit_message_text(
-            f"❌ Couldn't post to the reminder chat: {e}\n"
+            f"❌ Couldn't post to {label}: {e}\n"
             "Make sure the bot is an admin there."
         )
         return
 
-    type_label = "position-grouped" if msg_type == "pos" else "normal"
+    _log(query.from_user, "blast sent", f"{_fmt_day(target_date)} ({_fmt_label(msg_type)}) → {label}")
     await query.edit_message_text(
-        f"✅ Sent the {type_label} attendance for {date_for_db} to the reminder chat."
+        f"✅ Sent the {_fmt_label(msg_type)} attendance for {_fmt_day(target_date)} to {label}."
     )
+
+
+# ──────────────────────────────────────────────────────────────
+# IC — WEEKLY CARD (/week and the Sunday job)
+# ──────────────────────────────────────────────────────────────
+# One card per week (keyed by the week's start date). State lives in settings:
+#   wk_sel_<YYYYMMDD>    JSON {DDMMYYYY: include?} — toggles; default = not yet sent
+#   wk_status_<YYYYMMDD> "sent|@who|when|n" or "skipped|@who|when" once done
+# Sessions already sent (any path) are marked on their training record, so
+# nothing is double-posted by the day-before job or a second card.
+
+_WEEK_CACHE: dict[str, tuple[float, list]] = {}
+_WEEK_CACHE_TTL = 90  # seconds — toggling buttons re-renders from cache
+_SENDING: set[str] = set()
+
+
+def _week_key(start: date) -> str:
+    return start.strftime("%Y%m%d")
+
+
+def _dkey(d: date) -> str:
+    return d.strftime("%d%m%Y")
+
+
+def _fetch_week(start: date, fresh: bool = False) -> list[dict]:
+    key = _week_key(start)
+    hit = _WEEK_CACHE.get(key)
+    if not fresh and hit and time.monotonic() - hit[0] < _WEEK_CACHE_TTL:
+        return hit[1]
+    data = _sheets.get_sessions_in_range(
+        SHEET_ID, SHEET_NAME, SHEET_CREDS, start, start + timedelta(days=6),
+    )
+    _WEEK_CACHE[key] = (time.monotonic(), data)
+    return data
+
+
+def _week_sel(key: str) -> dict:
+    try:
+        return json.loads(db.get_setting(f"wk_sel_{key}") or "{}")
+    except ValueError:
+        return {}
+
+
+def _week_status(key: str) -> Optional[str]:
+    return db.get_setting(f"wk_status_{key}") or None
+
+
+def _session_rows(data: list[dict], key: str) -> list[dict]:
+    sel = _week_sel(key)
+    rows = []
+    for sd in data:
+        d  = sd["date"]
+        ds = d.strftime("%d/%m/%Y")
+        cancelled = db.has_cleared_training(ds)
+        tr   = db.get_training_by_date(ds)
+        sent = bool(tr and dict(tr).get("attendance_pos_sent_at"))
+        rows.append({
+            "sd": sd, "date": d, "cancelled": cancelled, "sent": sent,
+            "coming": _coming_count(sd),
+            "include": (not cancelled) and bool(sel.get(_dkey(d), not sent)),
+        })
+    return rows
+
+
+def _sendable(rows: list[dict]) -> list[dict]:
+    return [r for r in rows if r["include"] and r["coming"] > 0]
+
+
+def _session_line(r: dict) -> str:
+    sd   = r["sd"]
+    bits = [_fmt_day(r["date"])] + [escape(x) for x in (sd.get("venue"), sd.get("time")) if x]
+    base = " · ".join(bits)
+    if r["cancelled"]:
+        return f"🚫 <s>{base}</s> — cancelled"
+    note = f"{r['coming']} coming" if r["coming"] else "nobody marked coming yet"
+    if r["sent"]:
+        note += " · 📨 already sent"
+    return f"{'✅' if r['include'] else '⬜'} {base} — {note}"
+
+
+def _status_text(status: str) -> str:
+    parts = status.split("|")
+    if parts[0] == "sent" and len(parts) >= 4:
+        return f"✅ <b>Sent</b> {parts[3]} message(s) — {escape(parts[1])}, {escape(parts[2])}."
+    if parts[0] == "skipped" and len(parts) >= 3:
+        return f"⏭ <b>Skipped this week</b> — {escape(parts[1])}, {escape(parts[2])}."
+    return escape(status)
+
+
+def _week_card(start: date, data: list[dict]) -> tuple[str, Optional[InlineKeyboardMarkup]]:
+    key  = _week_key(start)
+    end  = start + timedelta(days=6)
+    rows = _session_rows(data, key)
+    status = _week_status(key)
+    lines = [f"📅 <b>Attendance for {start.strftime('%a %-d %b')} – {end.strftime('%a %-d %b')}</b>", ""]
+    if not rows:
+        lines.append("No trainings in the sheet for these days — nothing to send. 🎉")
+        return "\n".join(lines), InlineKeyboardMarkup(
+            [[InlineKeyboardButton("⚙️ Settings", callback_data="cfg_open")]]
+        )
+
+    lines += [_session_line(r) for r in rows]
+    lines += ["", f"<b>Format:</b> {_fmt_label()}", f"<b>Send to:</b> {escape(_dest_label_generic())}"]
+
+    if status:
+        lines += ["", _status_text(status)]
+        return "\n".join(lines), InlineKeyboardMarkup(
+            [[InlineKeyboardButton("🔄 Reopen this week", callback_data=f"wk_reopen_{key}")]]
+        )
+
+    lines += ["", "<i>Tap a training to include ✅ or skip ⬜ it.</i>"]
+    kb = []
+    for r in rows:
+        d = r["date"]
+        if r["cancelled"]:
+            kb.append([InlineKeyboardButton(f"🚫 {_fmt_day(d)} (cancelled)", callback_data=f"wk_cx_{key}_{_dkey(d)}")])
+        else:
+            kb.append([InlineKeyboardButton(
+                f"{'✅' if r['include'] else '⬜'} {_fmt_day(d)}", callback_data=f"wk_tog_{key}_{_dkey(d)}",
+            )])
+    other = "📋 Normal" if _cfg(SET_FORMAT) == "pos" else "🧩 By position"
+    kb.append([
+        InlineKeyboardButton("👀 Preview", callback_data=f"wk_prev_{key}"),
+        InlineKeyboardButton(f"🔁 {other}", callback_data=f"wk_fmt_{key}"),
+    ])
+    n = len(_sendable(rows))
+    if n:
+        kb.append([InlineKeyboardButton(f"📤 Send {n} message{'s' if n != 1 else ''}", callback_data=f"wk_ask_{key}")])
+    kb.append([
+        InlineKeyboardButton("⏭ Skip this week", callback_data=f"wk_skip_{key}"),
+        InlineKeyboardButton("⚙️ Settings",      callback_data="cfg_open"),
+    ])
+    return "\n".join(lines), InlineKeyboardMarkup(kb)
+
+
+async def _send_week(bot_obj, start: date, data: list[dict], user) -> tuple[list, str, int]:
+    """
+    Send one attendance message per included training. Returns
+    (results [(row, ok, note)], dest label, sent count). Marks the week done
+    when at least one message went out.
+    """
+    key  = _week_key(start)
+    rows = _session_rows(data, key)
+    chat_id, label = _dest_for(user.id if user else None)
+    if not chat_id:
+        return [], "⚠️ no team chat set", 0
+
+    fmt = _cfg(SET_FORMAT)
+    positions = _load_positions() if fmt == "pos" else {}
+    results, sent = [], 0
+    for r in rows:
+        if r["cancelled"] or not r["include"]:
+            continue
+        if not r["coming"]:
+            results.append((r, False, "nobody marked coming — not sent"))
+            continue
+        try:
+            training = _ensure_training(r["sd"])
+            await bot_obj.send_message(chat_id=chat_id, text=_build_msg(r["sd"], training, fmt, positions))
+            db.mark_attendance_pos_sent(training["id"])
+            sent += 1
+            results.append((r, True, "sent"))
+        except Exception as e:
+            logger.error("Weekly send for %s failed: %s", r["date"], e)
+            results.append((r, False, f"failed: {e}"))
+
+    rng = f"{start.strftime('%-d %b')}–{(start + timedelta(days=6)).strftime('%-d %b')}"
+    fails = [f"{_fmt_day(r['date'])} ({note})" for r, ok, note in results if not ok]
+    if sent:
+        when = datetime.now(SGT).strftime("%a %-d %b %H:%M")
+        db.set_setting(f"wk_status_{key}", f"sent|{_who(user)}|{when}|{sent}")
+    if not results:
+        _log(user, "week: nothing to send", f"{rng} — no ticked trainings")
+    else:
+        _log(user, "week sent" if sent else "week send FAILED",
+             f"{sent} msg(s) for {rng} → {label}" + (f"; not sent: {', '.join(fails)}" if fails else ""))
+    return results, label, sent
+
+
+def _results_text(results: list, label: str, sent: int) -> str:
+    lines = [f"{'✅ <b>Done!</b>' if sent else '❌ <b>Nothing sent.</b>'} "
+             f"Sent {sent} message{'s' if sent != 1 else ''} to {escape(label)}.", ""]
+    for r, ok, note in results:
+        icon = "✅" if ok else ("⏭" if note.startswith("nobody") else "❌")
+        lines.append(f"{icon} {_fmt_day(r['date'])}" + ("" if ok else f" — {escape(note)}"))
+    if not results:
+        lines.append("Nothing was ticked to send.")
+    return "\n".join(lines)
+
+
+async def _send_preview(bot_obj, chat_id: int, data: list[dict], key: str) -> None:
+    rows = _sendable(_session_rows(data, key))
+    if not rows:
+        await bot_obj.send_message(chat_id=chat_id, text="👀 Nothing ticked to preview.")
+        return
+    fmt = _cfg(SET_FORMAT)
+    positions = _load_positions() if fmt == "pos" else {}
+    await bot_obj.send_message(
+        chat_id=chat_id, parse_mode="HTML",
+        text=f"👀 <b>Preview</b> — exactly what will be posted ({len(rows)} message(s)). Nothing sent yet.",
+    )
+    for r in rows:
+        # training=None: preview must not write attendance to the DB
+        await bot_obj.send_message(chat_id=chat_id, text=_build_msg(r["sd"], None, fmt, positions))
+
+
+def _week_start_for_manual() -> date:
+    """/week on the weekly day means next week; any other day means from today."""
+    today = _today_sgt()
+    return today + timedelta(days=1) if today.weekday() == int(_cfg(SET_WEEK_DAY)) else today
+
+
+@ic_only
+async def cmd_week(update: Update, _context: ContextTypes.DEFAULT_TYPE):
+    """Open the weekly attendance card for the coming 7 days."""
+    if not _sheets_enabled:
+        await update.message.reply_text("❌ Google Sheets integration is not enabled.")
+        return
+    start = _week_start_for_manual()
+    wait = await update.message.reply_text("⏳ Checking the sheet…")
+    try:
+        data = _fetch_week(start, fresh=True)
+    except Exception as e:
+        logger.error("Sheet fetch error in /week: %s", e)
+        await wait.edit_text(f"❌ Couldn't read sheet: {e}")
+        return
+    text, markup = _week_card(start, data)
+    await wait.edit_text(text, parse_mode="HTML", reply_markup=markup)
+
+
+async def callback_week(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    user  = query.from_user
+    if not db.is_ic_or_master(user.id):
+        await query.answer("🔒 IC or master access required.", show_alert=True)
+        return
+    m = re.fullmatch(r"wk_(tog|cx|prev|fmt|ask|go|back|skip|skipok|reopen)_(\d{8})(?:_(\d{8}))?", query.data or "")
+    if not m:
+        await query.answer("❌ Invalid button.", show_alert=True)
+        return
+    action, key, dkey = m.groups()
+    start = datetime.strptime(key, "%Y%m%d").date()
+
+    if action == "cx":
+        await query.answer("This training is cancelled. Use /cancel to restore it.", show_alert=True)
+        return
+    status = _week_status(key)
+    if status and action not in ("back", "reopen"):
+        await query.answer("This week's already done ✅", show_alert=True)
+        action = "back"
+    elif key in _SENDING:
+        await query.answer("⏳ Already sending…", show_alert=True)
+        return
+    else:
+        await query.answer()
+
+    try:
+        data = _fetch_week(start, fresh=(action in ("go", "reopen")))
+    except Exception as e:
+        logger.error("Sheet fetch error in week card: %s", e)
+        await _safe_edit(query, f"❌ Couldn't read sheet: {escape(str(e))}")
+        return
+
+    if action == "tog":
+        sel  = _week_sel(key)
+        row  = next((r for r in _session_rows(data, key) if _dkey(r["date"]) == dkey), None)
+        if row:
+            sel[dkey] = not row["include"]
+            db.set_setting(f"wk_sel_{key}", json.dumps(sel))
+
+    elif action == "fmt":
+        new = "norm" if _cfg(SET_FORMAT) == "pos" else "pos"
+        db.set_setting(SET_FORMAT, new)
+        _log(user, "format changed", _fmt_label(new))
+
+    elif action == "reopen":
+        db.set_setting(f"wk_status_{key}", "")
+        _log(user, "week reopened", key)
+
+    elif action == "prev":
+        await _send_preview(context.bot, query.message.chat_id, data, key)
+        text, markup = _week_card(start, data)
+        await _safe_edit(query, "👀 Preview sent below ⬇️ — the card moved down too.")
+        await context.bot.send_message(query.message.chat_id, text, parse_mode="HTML", reply_markup=markup)
+        return
+
+    elif action == "ask":
+        rows  = _session_rows(data, key)
+        ready = _sendable(rows)
+        chat_id, label = _dest_for(user.id)
+        back  = InlineKeyboardButton("↩️ Back", callback_data=f"wk_back_{key}")
+        if not chat_id:
+            await _safe_edit(query, "⚠️ No team chat set yet. Open /settings → 📍 Send to and pick one.",
+                             InlineKeyboardMarkup([[back]]))
+            return
+        if not ready:
+            await _safe_edit(query, "Nothing ticked to send.", InlineKeyboardMarkup([[back]]))
+            return
+        lines = [f"📤 <b>Send {len(ready)} attendance message{'s' if len(ready) != 1 else ''}</b> "
+                 f"to <b>{escape(label)}</b>?", ""]
+        lines += [f"• {_fmt_day(r['date'])} ({r['coming']} coming)" for r in ready]
+        empty = [r for r in rows if r["include"] and not r["coming"]]
+        if empty:
+            lines += ["", "Not sending (nobody marked coming yet): " + ", ".join(_fmt_day(r["date"]) for r in empty)]
+        lines += ["", f"{_fmt_label()} · one message per training."]
+        await _safe_edit(query, "\n".join(lines), InlineKeyboardMarkup([[
+            InlineKeyboardButton("✅ Yes, send", callback_data=f"wk_go_{key}"), back,
+        ]]))
+        return
+
+    elif action == "go":
+        _SENDING.add(key)
+        try:
+            await _safe_edit(query, "⏳ Sending…")
+            results, label, sent = await _send_week(context.bot, start, data, user)
+        finally:
+            _SENDING.discard(key)
+        await _safe_edit(query, _results_text(results, label, sent))
+        return
+
+    elif action == "skip":
+        await _safe_edit(query, "⏭ <b>Skip this week?</b> Nothing will be sent for these trainings.",
+                         InlineKeyboardMarkup([[
+                             InlineKeyboardButton("⏭ Yes, skip", callback_data=f"wk_skipok_{key}"),
+                             InlineKeyboardButton("↩️ Back",     callback_data=f"wk_back_{key}"),
+                         ]]))
+        return
+
+    elif action == "skipok":
+        when = datetime.now(SGT).strftime("%a %-d %b %H:%M")
+        db.set_setting(f"wk_status_{key}", f"skipped|{_who(user)}|{when}")
+        _log(user, "week skipped", key)
+
+    text, markup = _week_card(start, data)
+    await _safe_edit(query, text, markup)
+
+
+async def _weekly_job(bot_obj, now: datetime) -> None:
+    """Weekly mode: on the weekly day/time, card (ask) or auto-send next Mon–Sun."""
+    day = int(_cfg(SET_WEEK_DAY))
+    hour, minute = _cfg_time(SET_WEEK_TIME)
+    if now.weekday() != day or (now.hour, now.minute) < (hour, minute):
+        return
+    start = now.date() + timedelta(days=1)
+    key   = _week_key(start)
+    if db.get_setting(WEEKLY_DONE_KEY) == key or _throttled("weekly", now):
+        return
+
+    try:
+        data = _fetch_week(start, fresh=True)
+    except Exception as e:
+        logger.warning("Weekly job sheet read failed: %s", e)
+        _retry_later("weekly", now)
+        return
+    db.set_setting(WEEKLY_DONE_KEY, key)
+
+    if not data:
+        _log(None, "weekly check", "no trainings in the sheet next week — nothing sent")
+        return
+    if _week_status(key):
+        return  # someone already handled this week via /week
+
+    targets = _ic_targets()
+    if _cfg(SET_SEND_MODE) == "auto":
+        results, label, sent = await _send_week(bot_obj, start, data, None)
+        summary = "🤖 <b>Auto-sent this week's attendance</b>\n\n" + _results_text(results, label, sent)
+        for uid in targets:
+            await _try_dm(bot_obj, uid, summary, parse_mode="HTML")
+        return
+
+    text, markup = _week_card(start, data)
+    text = f"👋 <b>Weekly attendance time!</b>\n\n{text}"
+    ok = 0
+    for uid in targets:
+        ok += await _try_dm(bot_obj, uid, text, parse_mode="HTML", reply_markup=markup)
+    _log(None, "weekly card sent", f"to {ok}/{len(targets)} IC(s)"
+         + ("" if ok == len(targets) else " — the rest must /start the bot first"))
+
+
+# ──────────────────────────────────────────────────────────────
+# IC — /settings (buttons only)
+# ──────────────────────────────────────────────────────────────
+
+def _settings_view(sub: str = "main") -> tuple[str, InlineKeyboardMarkup]:
+    mode  = _cfg(SET_SCHEDULE)
+    ask   = _cfg(SET_SEND_MODE) == "ask"
+    back  = InlineKeyboardButton("↩️ Back", callback_data="cfg_main")
+
+    if sub == "sched":
+        day = WEEKDAYS[int(_cfg(SET_WEEK_DAY))]
+        kb = [
+            [InlineKeyboardButton(f"{'🔘' if mode == 'weekly' else '⚪️'} Weekly — every {day}, whole week at once",
+                                  callback_data="cfg_sched_weekly")],
+            [InlineKeyboardButton(f"{'🔘' if mode == 'daily' else '⚪️'} Day before each training",
+                                  callback_data="cfg_sched_daily")],
+            [InlineKeyboardButton(f"{'🔘' if mode == 'off' else '⚪️'} Off — I'll send manually",
+                                  callback_data="cfg_sched_off")],
+            [back],
+        ]
+        return "📅 <b>When should I send attendance?</b>", InlineKeyboardMarkup(kb)
+
+    if sub == "auto":
+        return ("🤖 <b>Switch to automatic?</b>\n\nMessages will go out on schedule with "
+                "<b>no confirm step</b>. ICs still get a summary afterwards."), InlineKeyboardMarkup([[
+                    InlineKeyboardButton("✅ Yes, automatic", callback_data="cfg_mode_auto"), back,
+                ]])
+
+    if sub == "dest":
+        dest = _cfg(SET_DEST)
+        kb = [
+            [InlineKeyboardButton(f"{'🔘' if dest == 'group' else '⚪️'} {_team_chat_label()}",
+                                  callback_data="cfg_dest_group")],
+            [InlineKeyboardButton(f"{'🔘' if dest == 'dm' else '⚪️'} 💬 My DM with the bot (I'll forward it)",
+                                  callback_data="cfg_dest_dm")],
+            [InlineKeyboardButton("🔄 Pick a different group/channel", callback_data="cfg_dest_pick")],
+            [back],
+        ]
+        return "📍 <b>Where should attendance messages go?</b>", InlineKeyboardMarkup(kb)
+
+    # main
+    if mode == "weekly":
+        when = (f"Every {WEEKDAYS[int(_cfg(SET_WEEK_DAY))]} at {_hhmm(SET_WEEK_TIME)} — "
+                "all of next week's trainings at once")
+    elif mode == "daily":
+        when = f"The day before each training at {_hhmm(SET_POST_TIME)}"
+    else:
+        when = "Off — only when you use /week or /blast"
+    if ask:
+        how = ("Ask first — ICs get a card and tap 📤 Send" if mode != "daily"
+               else f"Ask first — ICs get a heads-up at {_hhmm(SET_HEADS_TIME)} and can tap ❌ No")
+    else:
+        how = "Automatic — sends by itself, no confirm"
+    dest = _dest_label_generic()
+    text = "\n".join([
+        "⚙️ <b>Attendance settings</b>",
+        "",
+        f"📅 <b>When:</b> {escape(when)}",
+        f"🔘 <b>How:</b> {escape(how)}",
+        f"📋 <b>Format:</b> {_fmt_label()}",
+        f"📍 <b>Send to:</b> {escape(dest)}",
+        "",
+        "<i>Tap a button to change it. Times are set by the main IC.</i>",
+    ])
+    kb = [
+        [InlineKeyboardButton({"weekly": "📅 When: Weekly ▸", "daily": "📅 When: Day before ▸",
+                               "off": "📅 When: Off ▸"}[mode] if mode in ("weekly", "daily", "off")
+                              else "📅 When ▸", callback_data="cfg_sched")],
+        [InlineKeyboardButton("🔘 How: Ask first → switch to Auto" if ask else "🔘 How: Auto → switch to Ask first",
+                              callback_data="cfg_mode")],
+        [InlineKeyboardButton("📋 Format: Normal → switch to Position" if _cfg(SET_FORMAT) != "pos"
+                              else "🧩 Format: Position → switch to Normal", callback_data="cfg_fmt")],
+        [InlineKeyboardButton("📍 Send to ▸", callback_data="cfg_dest")],
+        [InlineKeyboardButton("✅ Done", callback_data="cfg_done")],
+    ]
+    return text, InlineKeyboardMarkup(kb)
+
+
+def _chat_picker_keyboard() -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup([
+        [KeyboardButton("👥 Pick a group", request_chat=KeyboardButtonRequestChat(
+            request_id=1, chat_is_channel=False, bot_is_member=True, request_title=True))],
+        [KeyboardButton("📢 Pick a channel", request_chat=KeyboardButtonRequestChat(
+            request_id=2, chat_is_channel=True, bot_is_member=True, request_title=True))],
+        [KeyboardButton("✖️ Never mind")],
+    ], resize_keyboard=True, one_time_keyboard=True)
+
+
+@ic_only
+async def cmd_settings(update: Update, _context: ContextTypes.DEFAULT_TYPE):
+    text, markup = _settings_view()
+    await update.message.reply_text(text, parse_mode="HTML", reply_markup=markup)
+
+
+async def callback_settings(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    user  = query.from_user
+    if not db.is_ic_or_master(user.id):
+        await query.answer("🔒 IC or master access required.", show_alert=True)
+        return
+    action = (query.data or "").removeprefix("cfg_")
+    toast  = None
+    sub    = "main"
+
+    if action == "open":
+        await query.answer()
+        text, markup = _settings_view()
+        await context.bot.send_message(query.message.chat_id, text, parse_mode="HTML", reply_markup=markup)
+        return
+    if action == "done":
+        await query.answer("✅ Saved")
+        await _safe_edit(query, f"✅ <b>Settings saved.</b>\n\n{escape(_next_auto_text())}")
+        return
+
+    if action in ("sched", "dest"):
+        sub = action
+    elif action.startswith("sched_"):
+        new = action.removeprefix("sched_")
+        if new in ("weekly", "daily", "off"):
+            db.set_setting(SET_SCHEDULE, new)
+            _log(user, "schedule changed", new)
+            toast = "✅ Saved"
+    elif action == "mode":
+        if _cfg(SET_SEND_MODE) == "ask":
+            sub = "auto"
+        else:
+            db.set_setting(SET_SEND_MODE, "ask")
+            _log(user, "send mode changed", "ask first")
+            toast = "✅ Ask first"
+    elif action == "mode_auto":
+        db.set_setting(SET_SEND_MODE, "auto")
+        _log(user, "send mode changed", "automatic")
+        toast = "✅ Automatic"
+    elif action == "fmt":
+        new = "norm" if _cfg(SET_FORMAT) == "pos" else "pos"
+        db.set_setting(SET_FORMAT, new)
+        _log(user, "format changed", _fmt_label(new))
+        toast = f"✅ {_fmt_label(new)}"
+    elif action == "dest_dm":
+        db.set_setting(SET_DEST, "dm")
+        db.set_setting(SET_DEST_DM, str(user.id))
+        _log(user, "destination changed", "DM with the bot")
+        toast = "✅ Your DM"
+    elif action in ("dest_group", "dest_pick"):
+        if action == "dest_group" and _default_reminder_chat():
+            db.set_setting(SET_DEST, "group")
+            _log(user, "destination changed", _team_chat_label())
+            toast = "✅ Team chat"
+        elif query.message.chat.type != "private":
+            await query.answer("Open /settings in your DM with me to pick a chat.", show_alert=True)
+            return
+        else:
+            await query.answer()
+            await context.bot.send_message(
+                query.message.chat_id,
+                "👇 Tap a button below and choose the team group or channel.\n"
+                "<i>I need to already be in it (for channels: as an admin who can post).</i>",
+                parse_mode="HTML", reply_markup=_chat_picker_keyboard(),
+            )
+            return
+
+    await query.answer(toast)
+    text, markup = _settings_view(sub)
+    await _safe_edit(query, text, markup)
+
+
+async def handle_chat_shared(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """The IC picked a chat from the 👥/📢 picker in /settings."""
+    msg  = update.message
+    user = update.effective_user
+    role = db.get_role(user.id)
+    if role not in ("ic", "master"):
+        return
+    shared  = msg.chat_shared
+    chat_id = shared.chat_id
+    title   = getattr(shared, "title", None)
+    try:
+        await context.bot.send_message(chat_id, "🔔 This chat will now get the training attendance posts.")
+    except Exception as e:
+        logger.error("Chat picker: cannot post to %s: %s", chat_id, e)
+        await msg.reply_text(
+            f"⚠️ I couldn't post there: {e}\n"
+            "Add me to that chat (for channels: as an admin with 'Post messages'), then pick it again.",
+            reply_markup=_ic_keyboard(role),
+        )
+        return
+    if not title:
+        try:
+            title = (await context.bot.get_chat(chat_id)).title
+        except Exception:
+            title = None
+    _save_team_chat(chat_id, title, user)
+    await msg.reply_text(
+        f"✅ Attendance will go to <b>{escape(title or str(chat_id))}</b>.",
+        parse_mode="HTML", reply_markup=_ic_keyboard(role),
+    )
+    text, markup = _settings_view()
+    await msg.reply_text(text, parse_mode="HTML", reply_markup=markup)
+
+
+async def handle_never_mind(update: Update, _context: ContextTypes.DEFAULT_TYPE):
+    role = db.get_role(update.effective_user.id)
+    await update.message.reply_text("👍 No change.", reply_markup=_ic_keyboard(role))
+
+
+# ──────────────────────────────────────────────────────────────
+# IC — /cancel (or restore) a training by date
+# ──────────────────────────────────────────────────────────────
+
+async def _cancel_picker() -> tuple[str, InlineKeyboardMarkup]:
+    sessions = _sheets.get_upcoming_sessions(
+        SHEET_ID, SHEET_NAME, SHEET_CREDS, limit=ATTENDANCE_PICKER_SESSION_LIMIT, today=_today_sgt(),
+    )
+    kb = []
+    for s in sessions:
+        ds = s["date"].strftime("%d/%m/%Y")
+        label = f"{_fmt_day(s['date'])} · {s['venue']} · {s['time']}".strip(" ·")
+        if db.has_cleared_training(ds):
+            label = f"🚫 {_fmt_day(s['date'])} (cancelled — tap to restore)"
+        kb.append([InlineKeyboardButton(label, callback_data=f"cxl_pick_{_dkey(s['date'])}")])
+    kb.append([InlineKeyboardButton("✖️ Close", callback_data="cxl_close")])
+    text = ("🚫 <b>Cancel a training</b>\n\nWhich one?" if sessions
+            else "No upcoming trainings in the sheet.")
+    text += "\n\n<i>Tip: hiding the date column in the sheet also cancels it.</i>"
+    return text, InlineKeyboardMarkup(kb)
+
+
+@ic_only
+async def cmd_cancel(update: Update, _context: ContextTypes.DEFAULT_TYPE):
+    """Pick an upcoming training to cancel (or restore). /clear does the same."""
+    if not _sheets_enabled:
+        await update.message.reply_text("❌ Google Sheets integration is not enabled.")
+        return
+    try:
+        text, markup = await _cancel_picker()
+    except Exception as e:
+        logger.error("Sheet session fetch error in /cancel: %s", e)
+        await update.message.reply_text(f"❌ Couldn't read sheet: {e}")
+        return
+    await update.message.reply_text(text, parse_mode="HTML", reply_markup=markup)
+
+
+async def callback_cancel(update: Update, _context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    user  = query.from_user
+    if not db.is_ic_or_master(user.id):
+        await query.answer("🔒 IC or master access required.", show_alert=True)
+        return
+    await query.answer()
+    data = query.data or ""
+    if data == "cxl_close":
+        await _safe_edit(query, "Closed.")
+        return
+    if data == "cxl_back":
+        try:
+            text, markup = await _cancel_picker()
+        except Exception as e:
+            await _safe_edit(query, f"❌ Couldn't read sheet: {escape(str(e))}")
+            return
+        await _safe_edit(query, text, markup)
+        return
+
+    m = re.fullmatch(r"cxl_(pick|yes|undo)_(\d{8})", data)
+    if not m:
+        await _safe_edit(query, "❌ Invalid button.")
+        return
+    action = m.group(1)
+    d  = datetime.strptime(m.group(2), "%d%m%Y").date()
+    ds = d.strftime("%d/%m/%Y")
+    back = InlineKeyboardButton("↩️ Back", callback_data="cxl_back")
+
+    if action == "pick":
+        if db.has_cleared_training(ds):
+            await _safe_edit(query, f"♻️ <b>{_fmt_day(d)}</b> is cancelled. Restore it?",
+                             InlineKeyboardMarkup([[
+                                 InlineKeyboardButton("♻️ Yes, restore", callback_data=f"cxl_undo_{m.group(2)}"), back,
+                             ]]))
+        else:
+            await _safe_edit(
+                query,
+                f"🚫 <b>Cancel training on {_fmt_day(d)}?</b>\n\n"
+                "• No attendance will be sent for it (weekly card or day-before)\n"
+                "• Nothing is posted to the team — tell them yourself if needed\n"
+                "• You can restore it later in /cancel",
+                InlineKeyboardMarkup([[
+                    InlineKeyboardButton("✅ Yes, cancel it", callback_data=f"cxl_yes_{m.group(2)}"), back,
+                ]]),
+            )
+        return
+
+    if action == "yes":
+        db.cancel_date(ds)
+        _log(user, "training cancelled", _fmt_day(d))
+        await _safe_edit(query, f"🚫 Cancelled <b>{_fmt_day(d)}</b>. It'll be skipped everywhere.",
+                         InlineKeyboardMarkup([[back]]))
+        return
+
+    db.restore_date(ds)
+    _log(user, "training restored", _fmt_day(d))
+    await _safe_edit(query, f"♻️ Restored <b>{_fmt_day(d)}</b>.", InlineKeyboardMarkup([[back]]))
+
+
+# ──────────────────────────────────────────────────────────────
+# MASTER — /admin panel (only the main IC sees this)
+# ──────────────────────────────────────────────────────────────
+
+_LOG_PAGE = 15
+_TIME_KEYS = {"card": SET_WEEK_TIME, "post": SET_POST_TIME, "heads": SET_HEADS_TIME}
+_TIME_NAMES = {"card": "Weekly card", "post": "Day-before post", "heads": "IC heads-up (day-before mode)"}
+_TIME_CHOICES = ["07:00", "08:00", "09:00", "10:00", "12:00", "14:00",
+                 "15:00", "17:00", "18:00", "19:00", "20:00", "21:00"]
+
+
+def _admin_view(sub: str = "home", arg: Optional[str] = None) -> tuple[str, InlineKeyboardMarkup]:
+    home = InlineKeyboardButton("↩️ Back", callback_data="adm_home")
+
+    if sub == "logs":
+        offset = int(arg or 0)
+        total  = db.count_logs()
+        rows   = db.get_logs(_LOG_PAGE, offset)
+        lines  = [f"📜 <b>Activity log</b> ({offset + 1}–{offset + len(rows)} of {total})", ""]
+        for r in rows:
+            detail = (r["detail"] or "")[:140]
+            lines.append(f"<code>{escape(r['ts'][5:])}</code> {escape(r['username'] or '?')} — "
+                         f"<b>{escape(r['action'])}</b>" + (f": {escape(detail)}" if detail else ""))
+        if not rows:
+            lines.append("Nothing logged yet.")
+        nav = []
+        if offset + _LOG_PAGE < total:
+            nav.append(InlineKeyboardButton("◀ Older", callback_data=f"adm_logs_{offset + _LOG_PAGE}"))
+        if offset > 0:
+            nav.append(InlineKeyboardButton("Newer ▶", callback_data=f"adm_logs_{max(0, offset - _LOG_PAGE)}"))
+        return "\n".join(lines), InlineKeyboardMarkup([nav, [home]] if nav else [[home]])
+
+    if sub == "ics":
+        ics = [r for r in db.list_auth() if r["role"] == "ic"]
+        lines = ["👥 <b>ICs</b>", ""]
+        lines += [f"🔑 @{escape(r['username'] or str(r['user_id']))}" for r in ics] or ["No ICs — scheduled DMs come to you."]
+        lines += ["", "Add one: <code>/addic @username</code> (keeps the others)"]
+        kb = [[InlineKeyboardButton(f"❌ Remove @{r['username'] or r['user_id']}",
+                                    callback_data=f"adm_rmic_{r['user_id']}")] for r in ics]
+        return "\n".join(lines), InlineKeyboardMarkup(kb + [[home]])
+
+    if sub == "rmic":
+        name = _username_for(int(arg))
+        return f"❌ <b>Remove {escape(name)} as IC?</b>", InlineKeyboardMarkup([[
+            InlineKeyboardButton("✅ Yes, remove", callback_data=f"adm_rmicok_{arg}"),
+            InlineKeyboardButton("↩️ Back",        callback_data="adm_ics"),
+        ]])
+
+    if sub == "times":
+        day = WEEKDAYS[int(_cfg(SET_WEEK_DAY))]
+        text = "\n".join([
+            "⏰ <b>Times</b> (Singapore time)", "",
+            f"Weekly card: <b>{day} {_hhmm(SET_WEEK_TIME)}</b>",
+            f"Day-before post: <b>{_hhmm(SET_POST_TIME)}</b>",
+            f"IC heads-up (day-before mode): <b>{_hhmm(SET_HEADS_TIME)}</b>", "",
+            "<i>Custom minute: /settime card 18:30</i>",
+        ])
+        kb = [
+            [InlineKeyboardButton(f"📅 Weekly day: {day}", callback_data="adm_day")],
+            [InlineKeyboardButton(f"🕐 Weekly card: {_hhmm(SET_WEEK_TIME)}", callback_data="adm_t_card")],
+            [InlineKeyboardButton(f"🕒 Day-before post: {_hhmm(SET_POST_TIME)}", callback_data="adm_t_post")],
+            [InlineKeyboardButton(f"🔔 IC heads-up: {_hhmm(SET_HEADS_TIME)}", callback_data="adm_t_heads")],
+            [home],
+        ]
+        return text, InlineKeyboardMarkup(kb)
+
+    if sub == "day":
+        kb = [[InlineKeyboardButton(WEEKDAYS[i][:3], callback_data=f"adm_dset_{i}") for i in range(0, 4)],
+              [InlineKeyboardButton(WEEKDAYS[i][:3], callback_data=f"adm_dset_{i}") for i in range(4, 7)],
+              [InlineKeyboardButton("↩️ Back", callback_data="adm_times")]]
+        return "📅 <b>Which day should the weekly card go out?</b>", InlineKeyboardMarkup(kb)
+
+    if sub == "t":
+        cur = _hhmm(_TIME_KEYS[arg])
+        btns = [InlineKeyboardButton(("• " if t == cur else "") + t,
+                                     callback_data=f"adm_tset_{arg}_{t.replace(':', '')}") for t in _TIME_CHOICES]
+        kb = [btns[i:i + 4] for i in range(0, len(btns), 4)] + [[InlineKeyboardButton("↩️ Back", callback_data="adm_times")]]
+        return f"🕐 <b>{_TIME_NAMES[arg]}</b> — pick a time", InlineKeyboardMarkup(kb)
+
+    # home
+    ics  = [f"@{r['username']}" if r["username"] else str(r["user_id"]) for r in db.list_auth() if r["role"] == "ic"]
+    last = db.get_logs(1, 0)
+    last_line = (f"<code>{escape(last[0]['ts'][5:])}</code> {escape(last[0]['username'] or '?')} — "
+                 f"{escape(last[0]['action'])}") if last else "nothing yet"
+    text = "\n".join([
+        "👑 <b>Main IC panel</b> — only you can see this.", "",
+        f"<b>Next:</b> {escape(_next_auto_text())}",
+        f"<b>How:</b> {'ask first' if _cfg(SET_SEND_MODE) == 'ask' else 'automatic'} · "
+        f"<b>Format:</b> {_fmt_label()}",
+        f"<b>ICs:</b> {escape(', '.join(ics)) if ics else 'none (DMs come to you)'}",
+        f"<b>Last activity:</b> {last_line}",
+    ])
+    kb = [
+        [InlineKeyboardButton("📜 Activity log", callback_data="adm_logs_0"),
+         InlineKeyboardButton("👥 ICs",          callback_data="adm_ics")],
+        [InlineKeyboardButton("⏰ Times",        callback_data="adm_times"),
+         InlineKeyboardButton("🩺 Check sheet",  callback_data="adm_sheet")],
+        [InlineKeyboardButton("⚙️ Team settings", callback_data="cfg_open")],
+    ]
+    return text, InlineKeyboardMarkup(kb)
+
+
+@master_only
+async def cmd_admin(update: Update, _context: ContextTypes.DEFAULT_TYPE):
+    text, markup = _admin_view()
+    await update.message.reply_text(text, parse_mode="HTML", reply_markup=markup)
+
+
+@master_only
+async def cmd_logs(update: Update, _context: ContextTypes.DEFAULT_TYPE):
+    text, markup = _admin_view("logs", "0")
+    await update.message.reply_text(text, parse_mode="HTML", reply_markup=markup)
+
+
+@master_only
+async def cmd_settime(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    args = context.args or []
+    m = re.fullmatch(r"([01]?\d|2[0-3]):([0-5]\d)", args[1]) if len(args) == 2 else None
+    if not m or args[0] not in _TIME_KEYS:
+        await update.message.reply_text(
+            "Usage: `/settime card|post|heads HH:MM`\n"
+            "card = weekly card, post = day-before post, heads = IC heads-up\n"
+            "Example: `/settime card 18:30`",
+            parse_mode="Markdown",
+        )
+        return
+    value = f"{int(m.group(1)):02d}:{m.group(2)}"
+    db.set_setting(_TIME_KEYS[args[0]], value)
+    _log(update.effective_user, "time changed", f"{_TIME_NAMES[args[0]]} → {value}")
+    await update.message.reply_text(f"✅ {_TIME_NAMES[args[0]]} set to {value}.")
+
+
+async def callback_admin(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    user  = query.from_user
+    if db.get_role(user.id) != "master":
+        await query.answer("🔒 Main IC only.", show_alert=True)
+        return
+    data  = (query.data or "").removeprefix("adm_")
+    toast = None
+    view: tuple = ("home",)
+
+    if data in ("home", "ics", "times", "day"):
+        view = (data,)
+    elif m := re.fullmatch(r"logs_(\d+)", data):
+        view = ("logs", m.group(1))
+    elif m := re.fullmatch(r"rmic_(\d+)", data):
+        view = ("rmic", m.group(1))
+    elif m := re.fullmatch(r"rmicok_(\d+)", data):
+        uid = int(m.group(1))
+        name = _username_for(uid)
+        if db.remove_ic_by_user_id(uid):
+            _log(user, "IC removed", name)
+            await _set_commands_for(context.bot, uid, None)
+            toast = f"✅ Removed {name}"
+        view = ("ics",)
+    elif m := re.fullmatch(r"t_(card|post|heads)", data):
+        view = ("t", m.group(1))
+    elif m := re.fullmatch(r"tset_(card|post|heads)_(\d{2})(\d{2})", data):
+        value = f"{m.group(2)}:{m.group(3)}"
+        db.set_setting(_TIME_KEYS[m.group(1)], value)
+        _log(user, "time changed", f"{_TIME_NAMES[m.group(1)]} → {value}")
+        toast, view = f"✅ {value}", ("times",)
+    elif m := re.fullmatch(r"dset_([0-6])", data):
+        db.set_setting(SET_WEEK_DAY, m.group(1))
+        _log(user, "weekly day changed", WEEKDAYS[int(m.group(1))])
+        toast, view = f"✅ {WEEKDAYS[int(m.group(1))]}", ("times",)
+    elif data == "sheet":
+        await query.answer("⏳ Checking…")
+        try:
+            sessions  = _sheets.get_upcoming_sessions(SHEET_ID, SHEET_NAME, SHEET_CREDS, limit=3, today=_today_sgt())
+            positions = _sheets.get_positions(SHEET_ID, SHEET_POSITIONS_NAME, SHEET_CREDS)
+            nxt = ", ".join(_fmt_day(s["date"]) for s in sessions) or "none found"
+            text = (f"🩺 <b>Sheet OK</b>\n\nTab: <code>{escape(SHEET_NAME)}</code>\nNext trainings: {nxt}\n"
+                    f"Positions tab: {len(positions)} players in {len(set(positions.values()))} groups")
+        except Exception as e:
+            text = f"🩺 <b>Sheet problem</b>\n\n<code>{escape(str(e))}</code>"
+        await _safe_edit(query, text, InlineKeyboardMarkup([[InlineKeyboardButton("↩️ Back", callback_data="adm_home")]]))
+        return
+
+    await query.answer(toast)
+    text, markup = _admin_view(*view)
+    await _safe_edit(query, text, markup)
 
 
 # ──────────────────────────────────────────────────────────────
 # MAIN
 # ──────────────────────────────────────────────────────────────
 
+_CMDS_EVERYONE = [
+    BotCommand("start",         "Welcome message + status"),
+    BotCommand("help",          "Commands for your role"),
+    BotCommand("guide",         "How this bot works"),
+    BotCommand("attendance",    "Pick a session and view attendance"),
+    BotCommand("attendancepos", "Attendance grouped by position"),
+    BotCommand("acceptic",      "Accept a pending IC handover"),
+]
+_CMDS_IC = _CMDS_EVERYONE + [
+    BotCommand("week",            "This week's attendance — tick, preview, send"),
+    BotCommand("settings",        "When, where & which format"),
+    BotCommand("cancel",          "Cancel or restore a training"),
+    BotCommand("blast",           "Send one training's attendance now"),
+    BotCommand("sheetattendance", "Full breakdown for a date"),
+    BotCommand("training",        "Manually create a training session"),
+    BotCommand("reminderchat",    "Use this chat as the team chat"),
+    BotCommand("alias",           "Map a sheet name to a display name"),
+    BotCommand("unalias",         "Remove a name alias"),
+    BotCommand("handover",        "Hand over IC role to someone"),
+    BotCommand("listic",          "List IC and master users"),
+]
+_CMDS_MASTER = _CMDS_IC + [
+    BotCommand("admin",    "Main IC panel: logs, ICs, times"),
+    BotCommand("logs",     "Activity log"),
+    BotCommand("addic",    "Add an IC (keeps the others)"),
+    BotCommand("settime",  "Set a job time: card|post|heads HH:MM"),
+    BotCommand("removeic", "Revoke IC access from a user"),
+]
+
+
+async def _set_commands_for(bot_obj, user_id: int, role: Optional[str]) -> None:
+    """Per-user "/" menu so ICs and the master see their extra commands. Never raises."""
+    scope = BotCommandScopeChat(chat_id=user_id)
+    try:
+        if role == "master":
+            await bot_obj.set_my_commands(_CMDS_MASTER, scope=scope)
+        elif role == "ic":
+            await bot_obj.set_my_commands(_CMDS_IC, scope=scope)
+        else:
+            await bot_obj.delete_my_commands(scope=scope)
+    except Exception as e:
+        logger.info("Couldn't set commands for %s (they may not have started the bot): %s", user_id, e)
+
+
 async def post_init(app):
     """Register commands so Telegram shows autocomplete when users type /."""
-    public_commands = [
-        BotCommand("start",           "Welcome message + status"),
-        BotCommand("help",            "Show all available commands"),
-        BotCommand("attendance",      "Pick a session and view attendance"),
-        BotCommand("attendancepos",   "Attendance grouped by position"),
-        BotCommand("sheetattendance", "Pull attendance for a specific date"),
-        BotCommand("training",        "Manually create a training session"),
-        BotCommand("reminderchat",    "Redirect auto-reminders to this chat"),
-        BotCommand("blast",           "Send the attendance post to the channel now"),
-        BotCommand("acceptic",        "Accept a pending IC handover"),
-        BotCommand("alias",           "Map a sheet name to a display name"),
-        BotCommand("unalias",         "Remove a name alias"),
-        BotCommand("clear",           "Cancel the current training"),
-        BotCommand("handover",        "Hand over IC role to someone"),
-        BotCommand("listic",          "List IC and master users"),
-        BotCommand("removeic",        "Revoke IC access from a user"),
-    ]
-    await app.bot.set_my_commands(public_commands)
+    await app.bot.set_my_commands(_CMDS_EVERYONE, scope=BotCommandScopeDefault())
+    for r in db.list_auth():
+        await _set_commands_for(app.bot, r["user_id"], r["role"])
 
 
 def main():
@@ -1470,6 +2703,7 @@ def main():
 
     app.add_handler(CommandHandler("start",       cmd_start))
     app.add_handler(CommandHandler("help",        cmd_help))
+    app.add_handler(CommandHandler("guide",       cmd_guide))
     app.add_handler(CommandHandler("acceptic",    cmd_acceptic))
 
     app.add_handler(CommandHandler("training",      cmd_training))
@@ -1479,8 +2713,15 @@ def main():
     app.add_handler(CommandHandler("alias",             cmd_alias))
     app.add_handler(CommandHandler("unalias",           cmd_unalias))
 
-    app.add_handler(CommandHandler("clear",             cmd_clear))
-    app.add_handler(CallbackQueryHandler(callback_clear, pattern="^clear_"))
+    app.add_handler(CommandHandler("week",              cmd_week))
+    app.add_handler(CallbackQueryHandler(callback_week, pattern="^wk_"))
+    app.add_handler(CommandHandler("settings",          cmd_settings))
+    app.add_handler(CallbackQueryHandler(callback_settings, pattern="^cfg_"))
+    app.add_handler(MessageHandler(filters.StatusUpdate.CHAT_SHARED, handle_chat_shared))
+    app.add_handler(MessageHandler(filters.Regex(r"^✖️ Never mind$"), handle_never_mind))
+
+    app.add_handler(CommandHandler(["cancel", "clear"], cmd_cancel))
+    app.add_handler(CallbackQueryHandler(callback_cancel, pattern="^cxl_"))
     app.add_handler(CommandHandler(
         "reminderchat", cmd_reminderchat,
         filters=filters.UpdateType.MESSAGES | filters.UpdateType.CHANNEL_POST,
@@ -1488,40 +2729,29 @@ def main():
     app.add_handler(CommandHandler("blast",             cmd_blast))
     app.add_handler(CallbackQueryHandler(callback_blast_pick, pattern="^blast_pick_"))
     app.add_handler(CallbackQueryHandler(callback_blast_type, pattern="^blast_type_"))
+    app.add_handler(CallbackQueryHandler(callback_blast_go,   pattern="^blast_(go_|no$)"))
     app.add_handler(CallbackQueryHandler(callback_autopost,   pattern="^autopost_"))
     app.add_handler(CommandHandler("listic",            cmd_listic))
     app.add_handler(CommandHandler("handover",          cmd_handover))
+    app.add_handler(CallbackQueryHandler(callback_handover, pattern="^ho_"))
     app.add_handler(CommandHandler("removeic",          cmd_removeic))
+
+    app.add_handler(CommandHandler("admin",             cmd_admin))
+    app.add_handler(CommandHandler("logs",              cmd_logs))
+    app.add_handler(CommandHandler("addic",             cmd_addic))
+    app.add_handler(CommandHandler("settime",           cmd_settime))
+    app.add_handler(CallbackQueryHandler(callback_admin, pattern="^adm_"))
+
     app.add_handler(CommandHandler("sheetattendance",   cmd_sheetattendance))
     app.add_handler(CallbackQueryHandler(callback_attendance_pick, pattern="^att_pick_"))
     app.add_handler(CallbackQueryHandler(callback_attpos_pick,    pattern="^attpos_pick_"))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text_attendance))
 
     if _sheets_enabled:
-        # Daily day-before jobs: attendance post to the reminder chat, and the
-        # heads-up DM to ICs. The run_once calls catch up after restarts; each
-        # job's time gate + sent marker make them once-only.
-        def _seconds_until(hour: int, minute: int) -> float:
-            now_sgt = datetime.now(SGT)
-            target = now_sgt.replace(hour=hour, minute=minute, second=0, microsecond=0)
-            if target <= now_sgt:
-                target += timedelta(days=1)
-            return (target - now_sgt).total_seconds()
-
-        app.job_queue.run_repeating(
-            _auto_attendance_job, interval=86400,
-            first=_seconds_until(ATTENDANCE_POST_HOUR, ATTENDANCE_POST_MINUTE),
-        )
-        app.job_queue.run_once(_auto_attendance_job, when=10)
-        app.job_queue.run_repeating(
-            _ic_reminder_job, interval=86400,
-            first=_seconds_until(IC_REMINDER_HOUR, IC_REMINDER_MINUTE),
-        )
-        app.job_queue.run_once(_ic_reminder_job, when=15)
-        logger.info(
-            "Daily jobs scheduled: attendance post %02d:%02d SGT, IC reminder %02d:%02d SGT.",
-            ATTENDANCE_POST_HOUR, ATTENDANCE_POST_MINUTE, IC_REMINDER_HOUR, IC_REMINDER_MINUTE,
-        )
+        # One tick a minute; _scheduler_tick reads the in-bot schedule/time
+        # settings, so changes in /settings or /admin apply without a redeploy.
+        app.job_queue.run_repeating(_scheduler_tick, interval=60, first=20)
+        logger.info("Scheduler running (mode: %s).", _cfg(SET_SCHEDULE))
 
     # Open the health endpoint when PORT is set (Render web service + keep-alive pings)
     start_health_server()

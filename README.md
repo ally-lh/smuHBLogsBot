@@ -69,6 +69,7 @@ For a truly serverless AWS version, the bot would need to move from polling to a
    | `SHEET_NAME` | tab name for attendance (default: `Jan - Dec 2026`) |
    | `SHEET_POSNAME` | tab name for positions roster (default: `Positions`) |
    | `SHEET_CREDS` | path or raw JSON of your GCP service account |
+   | `WEEKLY_POST_TIME` | optional default weekly card time, e.g. `12:00` (changeable in-bot) |
 
 4. Railway auto-detects the `Procfile` and starts the bot
 5. Check the **Logs** tab — you should see `smuHBLogs is running.`
@@ -97,41 +98,16 @@ Done. The bot knows who has what.
 
 ---
 
-## Typical training workflow
+## How it works (2-minute version)
 
-**Day before training — coach sends equipment list:**
+1. **The Google Sheet is the source of truth.** Each date column = a training; hide a column = no training.
+2. **Once:** DM the bot `/settings` → 📍 Send to → 🔄 Pick a group/channel (Telegram's own picker; add the bot to that chat first).
+3. **Every Sunday 12:00** the bot DMs the ICs a card with next week's trainings. Tap to include/skip, 👀 Preview, 📤 Send → ✅ Yes. One attendance message per training.
+4. `/settings` changes when (weekly / day before / off), ask-first vs automatic, normal vs by-position, and team chat vs "my DM with the bot".
+5. `/cancel` cancels (or restores) a date. `/blast` sends one training now.
+6. The main IC (master) has `/admin`: activity log, IC list, times, sheet check.
 
-```
-/training 11/02/2026 jurong 7:30pm
-/required 10 balls, bibs, bands, tape bag, marker discs, tennis balls
-/reminderchat
-```
-
-Run `/reminderchat` inside the destination Telegram group. The bot will post position-grouped attendance there at 3 PM SGT one day before the training date.
-
-**Attendance message comes in — reply to it:**
-
-```
-/attendance
-```
-
-**Generate the delegation plan:**
-
-```
-/delegate
-```
-
-Bot outputs:
-- Who brings what directly
-- Who needs to pass gear to someone attending
-- What's unaccounted for (check MPSH locker)
-- A ready-to-copy message for the group
-
-**After training — log who took what home:**
-
-```
-/update ella 4 balls, ruhan 2 balls, allison 2 balls + bands, rena bibs, eunice tape bag
-```
+Full details: `CLAUDE.md` → Scheduling. `/guide` in the bot explains it to ICs.
 
 ---
 

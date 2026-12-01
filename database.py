@@ -86,6 +86,15 @@ _SCHEMA_SQLITE = """
         key   TEXT PRIMARY KEY,
         value TEXT NOT NULL
     );
+
+    CREATE TABLE IF NOT EXISTS activity_log (
+        id       INTEGER PRIMARY KEY AUTOINCREMENT,
+        ts       TEXT NOT NULL,
+        user_id  INTEGER,
+        username TEXT,
+        action   TEXT NOT NULL,
+        detail   TEXT
+    );
 """
 
 # BIGINT for Telegram user/chat ids — they exceed 32-bit integer range.
@@ -130,6 +139,15 @@ _SCHEMA_PG = """
     CREATE TABLE IF NOT EXISTS settings (
         key   TEXT PRIMARY KEY,
         value TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS activity_log (
+        id       SERIAL PRIMARY KEY,
+        ts       TEXT NOT NULL,
+        user_id  BIGINT,
+        username TEXT,
+        action   TEXT NOT NULL,
+        detail   TEXT
     );
 """
 
@@ -216,6 +234,15 @@ def clear_ics() -> None:
     conn.close()
 
 
+def remove_ic_by_user_id(user_id: int) -> bool:
+    conn = get_conn()
+    cur = _exec(conn, "DELETE FROM auth WHERE user_id = ? AND role = 'ic'", (user_id,))
+    conn.commit()
+    affected = cur.rowcount
+    conn.close()
+    return affected > 0
+
+
 def remove_ic_by_username(username: str) -> bool:
     conn = get_conn()
     cur = _exec(
@@ -297,6 +324,43 @@ def has_cleared_training(date_str: str) -> bool:
     ).fetchone()
     conn.close()
     return row is not None
+
+
+def cancel_date(date_str: str, venue: str = "TBC", report_time: str = "TBC") -> None:
+    """
+    Cancel training on a DD/MM/YYYY date: every scheduled record for it becomes
+    'cleared' (attendance wiped); if none exists a 'cleared' placeholder is
+    inserted, so the auto-posts skip the date even though the sheet has it.
+    """
+    conn = get_conn()
+    rows = _exec(
+        conn, "SELECT id FROM training WHERE date = ? AND status = 'scheduled'", (date_str,)
+    ).fetchall()
+    for r in rows:
+        _exec(conn, "DELETE FROM attendance WHERE training_id = ?", (r["id"],))
+        _exec(conn, "UPDATE training SET status = 'cleared' WHERE id = ?", (r["id"],))
+    if not rows:
+        _exec(
+            conn,
+            "INSERT INTO training (date, venue, report_time, status) VALUES (?, ?, ?, 'cleared')",
+            (date_str, (venue or "TBC").upper(), report_time or "TBC"),
+        )
+    conn.commit()
+    conn.close()
+
+
+def restore_date(date_str: str) -> bool:
+    """Undo cancel_date: cleared records for the date become scheduled again."""
+    conn = get_conn()
+    cur = _exec(
+        conn,
+        "UPDATE training SET status = 'scheduled' WHERE date = ? AND status = 'cleared'",
+        (date_str,),
+    )
+    conn.commit()
+    affected = cur.rowcount
+    conn.close()
+    return affected > 0
 
 
 def create_training(date: str, venue: str, report_time: str, reminder_chat_id: int = None) -> int:
@@ -468,3 +532,45 @@ def clear_active_training() -> bool:
     conn.commit()
     conn.close()
     return True
+
+
+# ──────────────────────────────────────────────────────────────
+# ACTIVITY LOG (master-only view)
+# ──────────────────────────────────────────────────────────────
+
+_LOG_KEEP = 500  # newest rows kept; older ones are pruned on insert
+
+
+def log_event(ts: str, user_id: Optional[int], username: str, action: str, detail: str = "") -> None:
+    conn = get_conn()
+    _exec(
+        conn,
+        "INSERT INTO activity_log (ts, user_id, username, action, detail) VALUES (?, ?, ?, ?, ?)",
+        (ts, user_id, username, action, detail),
+    )
+    _exec(
+        conn,
+        "DELETE FROM activity_log WHERE id NOT IN "
+        "(SELECT id FROM activity_log ORDER BY id DESC LIMIT ?)",
+        (_LOG_KEEP,),
+    )
+    conn.commit()
+    conn.close()
+
+
+def get_logs(limit: int = 15, offset: int = 0) -> list:
+    conn = get_conn()
+    rows = _exec(
+        conn,
+        "SELECT ts, username, action, detail FROM activity_log ORDER BY id DESC LIMIT ? OFFSET ?",
+        (limit, offset),
+    ).fetchall()
+    conn.close()
+    return rows
+
+
+def count_logs() -> int:
+    conn = get_conn()
+    row = _exec(conn, "SELECT COUNT(*) AS n FROM activity_log").fetchone()
+    conn.close()
+    return int(row["n"]) if row else 0
