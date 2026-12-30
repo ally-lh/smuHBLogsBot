@@ -129,7 +129,7 @@ if not BOT_TOKEN:
 _sheets_enabled = bool(SHEET_ID and SHEET_CREDS)
 if _sheets_enabled:
     import sheets as _sheets
-    logger.info("Google Sheets integration enabled (sheet: %s / %s)", SHEET_ID, SHEET_NAME)
+    logger.info("Google Sheets integration enabled (sheet %s; year tabs auto-detected, fallback %r)", SHEET_ID, SHEET_NAME)
 else:
     _sheets = None  # type: ignore
 
@@ -2623,7 +2623,8 @@ async def callback_admin(update: Update, context: ContextTypes.DEFAULT_TYPE):
             sessions  = _sheets.get_upcoming_sessions(SHEET_ID, SHEET_NAME, SHEET_CREDS, limit=3, today=_today_sgt())
             positions = _sheets.get_positions(SHEET_ID, SHEET_POSITIONS_NAME, SHEET_CREDS)
             nxt = ", ".join(_fmt_day(s["date"]) for s in sessions) or "none found"
-            text = (f"🩺 <b>Sheet OK</b>\n\nTab: <code>{escape(SHEET_NAME)}</code>\nNext trainings: {nxt}\n"
+            tabs = _sheets.list_attendance_tabs(SHEET_ID, SHEET_NAME, SHEET_CREDS)
+            text = (f"🩺 <b>Sheet OK</b>\n\nYear tabs: {escape(', '.join(tabs)) or 'none found'}\nNext trainings: {nxt}\n"
                     f"Positions tab: {len(positions)} players in {len(set(positions.values()))} groups")
         except Exception as e:
             text = f"🩺 <b>Sheet problem</b>\n\n<code>{escape(str(e))}</code>"

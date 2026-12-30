@@ -39,15 +39,24 @@ from datetime import datetime, timedelta, date
 import sheets
 if args.fake:
     # Same layout as the real tab: row 1 venue, row 2 date, row 3 time, row 4+ players.
-    def _fake_tab(*_a):
-        hdr  = ["", "8 Dec, Tue", "9 Dec, Wed", "10 Dec, Thu", "12 Dec, Sat"]
-        rows = [["instructions"], ["", "MPSH", "MPSH", "Jurong", "MPSH"], hdr, ["", "7:30pm", "7:30pm", "8pm", "9am"],
-                ["Ally", "1", "1", "1", ""], ["Ruhan", "1 (late, work, 8pm)", "0", "1", ""],
-                ["Eunice", "0(class)", "1", "1", "tbc"], ["Total", "2", "2", "3", "0"]]
-        meta = {"sheets": [{"properties": {"sheetId": 0}, "data": [{"startColumn": 0, "columnMetadata":
-                [{}, {}, {"hiddenByUser": True}, {}, {}]}]}]}   # 9 Dec column hidden
-        return NS(fetch_sheet_metadata=lambda params=None: meta), NS(id=0), rows
-    sheets._read_tab = _fake_tab
+    # Same layout as the real tabs: row 1 venue, row 2 date, row 3 time, row 4+ players.
+    _TABS = {
+        "Jan - Dec 2026": [["instructions"], ["", "MPSH", "MPSH", "Jurong", "MPSH", "Old"],
+                           ["", "8 Dec, Tue", "9 Dec, Wed", "10 Dec, Thu", "12 Dec, Sat", "2 Jan, Fri"],
+                           ["", "7:30pm", "7:30pm", "8pm", "7.45am", "OLD 2026 DATA"],
+                           ["Ally", "1", "1", "1", "", "1"], ["Ruhan", "1 (late, work, 8pm)", "0", "1", "", "1"],
+                           ["Eunice", "0(class)", "1", "1", "tbc", "1"], ["Total", "2", "2", "3", "0", "3"]],
+        "Jan-Dec 2027":   [["instructions"], ["", "MPSH", "DELTA"], ["", "2 Jan, Sat", "4 Jan, Mon"],
+                           ["", "7.45AM", "6.45PM"], ["Ally", "1", "1"], ["Ruhan", "", "1"], ["Eunice", "1", "0"]],
+    }
+    _HIDDEN = {"Jan - Dec 2026": [2]}   # 9 Dec column hidden
+    def _fake_open(*_a):
+        meta = {"sheets": [{"properties": {"sheetId": n, "title": t}, "data": [{"startColumn": 0, "columnMetadata":
+                [{"hiddenByUser": True} if i in _HIDDEN.get(t, []) else {} for i in range(10)]}]}
+                for n, t in enumerate(_TABS)]}
+        return NS(fetch_sheet_metadata=lambda params=None: meta,
+                  values_get=lambda rng: {"values": _TABS[rng.strip("'").replace("''", "'")]})
+    sheets._open_spreadsheet = _fake_open
     sheets.get_positions = lambda *a: {"Ally": "CENTERS".title(), "Eunice": "Wingers", "Ruhan": "Pivots"}
 
 import bot as B
@@ -87,7 +96,7 @@ BOT = FakeBot()
 
 async def main():
     print(f"Mode: {B._cfg(B.SET_SCHEDULE)} / {B._cfg(B.SET_SEND_MODE)} / {B._fmt_label()}  ·  ICs: {', '.join('@'+u for u in ic_names)}")
-    print(f"Sheet: {'FAKE (9 Dec column hidden)' if args.fake else B.SHEET_NAME}")
+    print(f"Sheet: {'FAKE (2026 + 2027 tabs, 9 Dec hidden)' if args.fake else B.SHEET_NAME}")
     try:
         sessions = B._sheets.get_upcoming_sessions(B.SHEET_ID, B.SHEET_NAME, B.SHEET_CREDS, limit=10, today=NOW[0].date())
     except Exception as e:

@@ -47,7 +47,7 @@
 | `BOT_TOKEN`        | —                | Telegram bot token (required)        |
 | `MASTER_ID`        | `605114234`      | Telegram user ID of the master       |
 | `SHEET_ID`         | team workbook ID | Google Sheets spreadsheet ID         |
-| `SHEET_NAME`       | `Jan - Dec 2026` | Tab name for attendance tracking     |
+| `SHEET_NAME`       | `Jan - Dec 2026` | Fallback attendance tab, only used if no tab title has a year (year tabs are auto-detected) |
 | `SHEET_POSNAME`    | `Positions`      | Tab name for the positions roster    |
 | `SHEET_CREDS`      | `service_account.json` | Path or raw JSON for GCP creds |
 | `DATABASE_URL`     | —                | Postgres URI (Supabase); when set, used instead of SQLite |
@@ -67,7 +67,17 @@ Deployment: see `deploy/DEPLOY.md` (Render free tier + Supabase + UptimeRobot).
 
 ## Sheet layouts (read-only)
 
-### Attendance sheet (`SHEET_NAME`)
+### Attendance sheets (one tab per year)
+Tabs whose title matches `Jan … Dec YYYY` (e.g. `Jan - Dec 2026`, `Jan-Dec 2027`;
+spacing/dash optional, regex `_YEAR_TAB_RE` in sheets.py) are found automatically.
+Each date is read from the tab for **its** year, and a header like `2 Jan, Fri`
+takes its year from the tab title (so old Jan columns in last year's tab are never
+read as next January). Ranges/pickers that cross New Year read both tabs. Other
+tabs (Positions, "Extra Training days", …) are ignored. One metadata call returns
+every tab's title + hidden columns. A new year needs **no code change** — just
+add a tab named `Jan - Dec 2028`.
+
+Each year tab:
 | Row (0-based) | Content |
 |---|---|
 | 0 | Instructions / header text |

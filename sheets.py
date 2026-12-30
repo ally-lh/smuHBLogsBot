@@ -3,6 +3,7 @@ sheets.py — Read-only Google Sheets integration for smuHBLogs.
 Reads the team attendance spreadsheet and parses each cell's status.
 
 Sheet layout assumed:
+  One tab per year, e.g. "Jan - Dec 2026", "Jan-Dec 2027" (see YEAR TABS).
   Row 1 (idx 0): header / instruction text
   Row 2 (idx 1): venue names per session
   Row 3 (idx 2): dates  e.g. "17 Mar, Tues"
@@ -57,33 +58,6 @@ def _get_client(creds_path: str) -> gspread.Client:
     except (json.JSONDecodeError, ValueError):
         creds = Credentials.from_service_account_file(creds_path, scopes=_SCOPES)
     return gspread.authorize(creds)
-
-
-# Only pull column visibility — no cell data — when checking for hidden columns.
-_COLUMN_METADATA_FIELDS = "sheets(properties(sheetId),data(startColumn,columnMetadata(hiddenByUser)))"
-
-
-def _hidden_column_indices(metadata: dict, sheet_id: int) -> frozenset[int]:
-    """0-based indices of columns hidden (or collapsed) in the given tab."""
-    for sheet in metadata.get("sheets", []):
-        if sheet.get("properties", {}).get("sheetId") != sheet_id:
-            continue
-        return frozenset(
-            grid.get("startColumn", 0) + offset
-            for grid in sheet.get("data", [])
-            for offset, col in enumerate(grid.get("columnMetadata", []))
-            if col.get("hiddenByUser")
-        )
-    return frozenset()
-
-
-def _get_hidden_columns(spreadsheet: gspread.Spreadsheet, sheet: gspread.Worksheet) -> frozenset[int]:
-    """
-    Hidden date columns mean "no training that day", so callers skip them.
-    Raises on API errors, same as the cell reads.
-    """
-    metadata = spreadsheet.fetch_sheet_metadata(params={"fields": _COLUMN_METADATA_FIELDS})
-    return _hidden_column_indices(metadata, sheet.id)
 
 
 # ──────────────────────────────────────────────────────────────
@@ -184,40 +158,74 @@ def format_cell_status(parsed: dict) -> str:
 
 
 # ──────────────────────────────────────────────────────────────
-# DATE MATCHING
+# YEAR TABS
 # ──────────────────────────────────────────────────────────────
+# Attendance lives in one tab per year, named like "Jan - Dec 2026" or
+# "Jan-Dec 2027" (spacing varies). Each date is read from the tab for ITS
+# year, and a header like "2 Jan, Fri" takes its year from the tab title —
+# so the Jan 2026 columns in the 2026 tab are never mistaken for Jan 2027.
+# The `sheet_name` argument (SHEET_NAME) is only a fallback, used when no tab
+# title has a year in it (then the year is inferred as before).
 
-def _find_date_column(date_row: list, target: date) -> Optional[int]:
+_YEAR_TAB_RE   = re.compile(r'\bjan\s*-?\s*dec\s*(20\d{2})\b', re.IGNORECASE)
+_DATE_HDR_RE   = re.compile(r'^\s*(\d{1,2})\s+([A-Za-z]{3})')
+# One metadata call gives every tab's title AND its hidden columns.
+_TABS_FIELDS   = "sheets(properties(sheetId,title),data(startColumn,columnMetadata(hiddenByUser)))"
+
+
+def _open_spreadsheet(spreadsheet_id: str, creds_path: str) -> gspread.Spreadsheet:
+    return _get_client(creds_path).open_by_key(spreadsheet_id)
+
+
+def _tab_year(title: str) -> Optional[int]:
+    m = _YEAR_TAB_RE.search(title or "")
+    return int(m.group(1)) if m else None
+
+
+def _attendance_tabs(spreadsheet: gspread.Spreadsheet, fallback_name: str) -> list[dict]:
     """
-    Find the column index whose header matches target date.
-    Matches on day number + month abbreviation only (ignores weekday).
-    Handles formats like "17 Mar, Tues", "18 Mar, Wed", "8 Apr, Wed" etc.
+    Every year tab as {"title", "year", "hidden"} (hidden = 0-based hidden
+    column indices). The fallback tab is included with year None only if
+    its title has no year.
     """
-    target_day = target.day
-    target_month = target.strftime("%b").lower()  # e.g. "mar"
+    meta = spreadsheet.fetch_sheet_metadata(params={"fields": _TABS_FIELDS})
+    tabs = []
+    for sheet in meta.get("sheets", []):
+        title = sheet.get("properties", {}).get("title", "")
+        year  = _tab_year(title)
+        if year is None and title != fallback_name:
+            continue
+        hidden = frozenset(
+            grid.get("startColumn", 0) + offset
+            for grid in sheet.get("data", [])
+            for offset, col in enumerate(grid.get("columnMetadata", []))
+            if col.get("hiddenByUser")
+        )
+        tabs.append({"title": title, "year": year, "hidden": hidden})
+    return tabs
 
-    for i, cell in enumerate(date_row):
-        m = re.match(r'^\s*(\d{1,2})\s+([A-Za-z]{3})', cell.strip())
-        if m and int(m.group(1)) == target_day and m.group(2).lower() == target_month:
-            return i
-    return None
+
+def _tabs_for_years(tabs: list[dict], years: set[int]) -> list[dict]:
+    """The tab for each wanted year (first one wins); legacy fallback if none have a year."""
+    chosen, seen = [], set()
+    for t in tabs:
+        if t["year"] in years and t["year"] not in seen:
+            chosen.append(t)
+            seen.add(t["year"])
+    if not chosen and not any(t["year"] for t in tabs):
+        chosen = [t for t in tabs if t["year"] is None][:1]
+    return chosen
 
 
-# ──────────────────────────────────────────────────────────────
-# UPCOMING SESSIONS
-# ──────────────────────────────────────────────────────────────
-
-def _read_tab(spreadsheet_id: str, sheet_name: str, creds_path: str):
-    """Open the tab and return (spreadsheet, worksheet, all cell values)."""
-    client      = _get_client(creds_path)
-    spreadsheet = client.open_by_key(spreadsheet_id)
-    sheet       = spreadsheet.worksheet(sheet_name)
-    return spreadsheet, sheet, sheet.get_all_values()
+def _tab_rows(spreadsheet: gspread.Spreadsheet, title: str) -> list[list[str]]:
+    """All cell values of a tab (rows may be ragged — callers bounds-check)."""
+    quoted = "'" + title.replace("'", "''") + "'"
+    return spreadsheet.values_get(quoted).get("values", [])
 
 
 def _infer_date(cell: str, ref: date) -> Optional[date]:
-    """Turn a "17 Mar, Tues" header into the first matching date on/after ref."""
-    m = re.match(r'^\s*(\d{1,2})\s+([A-Za-z]{3})', cell.strip())
+    """Legacy (no year in tab title): first matching date on/after ref."""
+    m = _DATE_HDR_RE.match(cell or "")
     if not m:
         return None
     for year in (ref.year, ref.year + 1):
@@ -228,6 +236,41 @@ def _infer_date(cell: str, ref: date) -> Optional[date]:
         if d >= ref:
             return d
     return None
+
+
+def _header_date(cell: str, year: Optional[int], ref: date) -> Optional[date]:
+    """Date of a "2 Jan, Fri"-style header in a tab for `year`."""
+    if year is None:
+        return _infer_date(cell, ref)
+    m = _DATE_HDR_RE.match(cell or "")
+    if not m:
+        return None
+    try:
+        return datetime.strptime(f"{int(m.group(1))} {m.group(2)} {year}", "%d %b %Y").date()
+    except ValueError:
+        return None
+
+
+def _visible_columns(spreadsheet_id: str, sheet_name: str, creds_path: str,
+                     years: set[int], ref: date):
+    """Yield (rows, col_idx, date) for every visible date column in the tabs for `years`."""
+    spreadsheet = _open_spreadsheet(spreadsheet_id, creds_path)
+    for tab in _tabs_for_years(_attendance_tabs(spreadsheet, sheet_name), years):
+        rows = _tab_rows(spreadsheet, tab["title"])
+        if len(rows) <= _DATE_ROW:
+            continue
+        for i, cell in enumerate(rows[_DATE_ROW]):
+            if i in tab["hidden"]:
+                continue  # hidden column = no training that day
+            d = _header_date(cell, tab["year"], ref)
+            if d:
+                yield rows, i, d
+
+
+def list_attendance_tabs(spreadsheet_id: str, sheet_name: str, creds_path: str) -> list[str]:
+    """Titles of the tabs the bot reads attendance from (for the /admin sheet check)."""
+    spreadsheet = _open_spreadsheet(spreadsheet_id, creds_path)
+    return [t["title"] for t in _attendance_tabs(spreadsheet, sheet_name)]
 
 
 def _session_from_column(rows: list[list[str]], col_idx: int, target_date: date) -> dict:
@@ -250,6 +293,10 @@ def _session_from_column(rows: list[list[str]], col_idx: int, target_date: date)
     }
 
 
+# ──────────────────────────────────────────────────────────────
+# READ FUNCTIONS
+# ──────────────────────────────────────────────────────────────
+
 def get_sessions_in_range(
     spreadsheet_id: str,
     sheet_name: str,
@@ -258,23 +305,16 @@ def get_sessions_in_range(
     end: date,
 ) -> list[dict]:
     """
-    Every visible training column dated start..end (inclusive), read in ONE
-    sheet fetch. Each entry is shaped like get_attendance()'s result.
-    Hidden columns are skipped (= no training). Sorted by date.
+    Every visible training dated start..end (inclusive), each shaped like
+    get_attendance()'s result, sorted by date. A range crossing New Year
+    reads both year tabs. Hidden columns are skipped (= no training).
     """
-    spreadsheet, sheet, rows = _read_tab(spreadsheet_id, sheet_name, creds_path)
-    if len(rows) <= _DATE_ROW:
-        return []
-    hidden = _get_hidden_columns(spreadsheet, sheet)
-    out = []
-    for i, cell in enumerate(rows[_DATE_ROW]):
-        if i in hidden:
-            continue
-        d = _infer_date(cell, start)
-        if d and start <= d <= end:
-            out.append(_session_from_column(rows, i, d))
-    out.sort(key=lambda s: s["date"])
-    return out
+    found: dict[date, dict] = {}
+    for rows, i, d in _visible_columns(spreadsheet_id, sheet_name, creds_path,
+                                       {start.year, end.year}, start):
+        if start <= d <= end and d not in found:
+            found[d] = _session_from_column(rows, i, d)
+    return [found[d] for d in sorted(found)]
 
 
 def get_upcoming_sessions(
@@ -285,50 +325,23 @@ def get_upcoming_sessions(
     today: Optional[date] = None,
 ) -> list[dict]:
     """
-    Return the next `limit` training sessions from today onwards.
-    Each entry: {"date": date, "venue": str, "time": str}
+    Return the next `limit` visible training sessions from today onwards
+    (this year's tab, then next year's). Each entry: {"date", "venue", "time"}.
     """
-    spreadsheet, sheet, rows = _read_tab(spreadsheet_id, sheet_name, creds_path)
+    today = today or date.today()
+    found: dict[date, dict] = {}
+    for rows, i, d in _visible_columns(spreadsheet_id, sheet_name, creds_path,
+                                       {today.year, today.year + 1}, today):
+        if d >= today and d not in found:
+            venue_row = rows[_VENUE_ROW] if len(rows) > _VENUE_ROW else []
+            time_row  = rows[_TIME_ROW]  if len(rows) > _TIME_ROW  else []
+            found[d] = {
+                "date":  d,
+                "venue": venue_row[i].strip() if i < len(venue_row) else "",
+                "time":  time_row[i].strip()  if i < len(time_row)  else "",
+            }
+    return [found[d] for d in sorted(found)][:limit]
 
-    if len(rows) <= _DATE_ROW:
-        return []
-
-    hidden    = _get_hidden_columns(spreadsheet, sheet)
-    today     = today or date.today()
-    date_row  = rows[_DATE_ROW]
-    venue_row = rows[_VENUE_ROW] if len(rows) > _VENUE_ROW else []
-    time_row  = rows[_TIME_ROW]  if len(rows) > _TIME_ROW  else []
-
-    sessions = []
-    for i, cell in enumerate(date_row):
-        if i in hidden:
-            continue
-        m = re.match(r'^\s*(\d{1,2})\s+([A-Za-z]{3})', cell.strip())
-        if not m:
-            continue
-        day   = int(m.group(1))
-        month = m.group(2)
-        # Try current year, then next year
-        for year in (today.year, today.year + 1):
-            try:
-                d = datetime.strptime(f"{day} {month} {year}", "%d %b %Y").date()
-            except ValueError:
-                continue
-            if d >= today:
-                sessions.append({
-                    "date":  d,
-                    "venue": venue_row[i].strip() if i < len(venue_row) else "",
-                    "time":  time_row[i].strip()  if i < len(time_row)  else "",
-                })
-                break
-
-    sessions.sort(key=lambda s: s["date"])
-    return sessions[:limit]
-
-
-# ──────────────────────────────────────────────────────────────
-# MAIN READ FUNCTION
-# ──────────────────────────────────────────────────────────────
 
 def get_attendance(
     spreadsheet_id: str,
@@ -337,31 +350,19 @@ def get_attendance(
     target_date: Optional[date] = None,
 ) -> Optional[dict]:
     """
-    Read attendance for target_date (defaults to today) from the Google Sheet.
+    Read attendance for target_date (defaults to today) from that year's tab.
 
-    Returns:
-      {
-        "date":       date object,
-        "venue":      str,
-        "time":       str,
-        "attendance": {name: parsed_cell_dict, ...},
-      }
-    or None if the date column isn't found in the sheet or is hidden.
+    Returns {"date", "venue", "time", "attendance": {name: parsed_cell}}, or
+    None if the date has no column there or its column is hidden.
     Raises on connection/auth errors.
     """
     if target_date is None:
         target_date = date.today()
-
-    spreadsheet, sheet, rows = _read_tab(spreadsheet_id, sheet_name, creds_path)
-
-    if len(rows) <= _DATE_ROW:
-        return None
-
-    col_idx = _find_date_column(rows[_DATE_ROW], target_date)
-    if col_idx is None or col_idx in _get_hidden_columns(spreadsheet, sheet):
-        return None
-
-    return _session_from_column(rows, col_idx, target_date)
+    for rows, i, d in _visible_columns(spreadsheet_id, sheet_name, creds_path,
+                                       {target_date.year}, target_date):
+        if d == target_date:
+            return _session_from_column(rows, i, d)
+    return None
 
 
 # ──────────────────────────────────────────────────────────────

@@ -40,6 +40,7 @@ sheets.get_sessions_in_range = get_sessions_in_range
 sheets.get_attendance = get_attendance
 sheets.get_upcoming_sessions = get_upcoming_sessions
 sheets.get_positions = get_positions
+sheets.list_attendance_tabs = lambda *a: ["Jan - Dec 2026", "Jan-Dec 2027"]
 
 import bot as B
 import database as db
